@@ -1,7 +1,8 @@
 ;; (npl agent runtime) — Native NPL OpenAI-compatible Agent Harness.
 ;;
 ;; Combines:
-;;   - OpenAI /v1/chat/completions ReAct loop
+;;   - OpenAI /v1/chat/completions ReAct loop with prefix-cache-safe context injection
+;;   - Composable Pi-agent-style extensions (`agent-use!` + lifecycle hooks)
 ;;   - Concurrent virtual-thread tool execution & sub-agent orchestration
 ;;   - Delimited-continuation (shift/reset) HITL interrupt & resume
 ;;   - NPL-object-native session memory & persistent Code-Mode bindings
@@ -9,10 +10,14 @@
 (define-library (npl agent runtime)
   (export make-agent agent?
           agent-id agent-config agent-system-prompt
-          agent-messages agent-memory agent-tools agent-scheduler
+          agent-messages agent-set-messages!
+          agent-memory agent-tools agent-scheduler
           agent-code-bindings agent-step-count agent-max-steps
-          agent-checkpoints
-          agent-register-tool! agent-add-message!
+          agent-checkpoints agent-last-response
+          agent-extensions agent-use!
+          make-agent-extension agent-extension? agent-extension-name
+          with-code-bindings-context
+          agent-register-tool! agent-add-message! agent-eval!
           agent-interrupt? agent-interrupt-call-id
           agent-interrupt-tool-name agent-interrupt-tool-args
           agent-interrupt-resume
@@ -54,10 +59,40 @@
       (tool-args agent-interrupt-tool-args)
       (resume agent-interrupt-resume))
 
+    (define-record-type <agent-extension>
+      (%make-agent-extension name on-attach static-context-provider
+                             dynamic-context-provider
+                             before-turn after-turn before-tool after-tool)
+      agent-extension?
+      (name agent-extension-name)
+      (on-attach agent-extension-on-attach)
+      (static-context-provider agent-extension-static-context-provider)
+      (dynamic-context-provider agent-extension-dynamic-context-provider)
+      (before-turn agent-extension-before-turn)
+      (after-turn agent-extension-after-turn)
+      (before-tool agent-extension-before-tool)
+      (after-tool agent-extension-after-tool))
+
+    ;; 7-arg form treats `context-provider` as dynamic (tail-injected, prefix-cache safe).
+    ;; 8-arg form separates `static-context-provider` (system prompt) and
+    ;; `dynamic-context-provider` (tail-injected runtime context).
+    (define make-agent-extension
+      (case-lambda
+        ((name on-attach dynamic-context-provider before-turn after-turn before-tool after-tool)
+         (make-agent-extension name on-attach #f dynamic-context-provider
+                               before-turn after-turn before-tool after-tool))
+        ((name on-attach static-context-provider dynamic-context-provider
+               before-turn after-turn before-tool after-tool)
+         (unless (and (string? name) (> (string-length name) 0))
+           (error "make-agent-extension: name must be a non-empty string" name))
+         (%make-agent-extension name on-attach static-context-provider
+                                dynamic-context-provider
+                                before-turn after-turn before-tool after-tool))))
+
     (define-record-type <agent>
       (%make-agent id config system-prompt messages memory tools
                    scheduler code-bindings-box step-count max-steps
-                   checkpoints)
+                   checkpoints extensions last-response)
       agent?
       (id agent-id)
       (config agent-config agent-config-set!)
@@ -69,7 +104,17 @@
       (code-bindings-box agent-code-bindings-box)
       (step-count agent-step-count agent-step-count-set!)
       (max-steps agent-max-steps agent-max-steps-set!)
-      (checkpoints agent-checkpoints agent-checkpoints-set!))
+      (checkpoints agent-checkpoints agent-checkpoints-set!)
+      (extensions agent-extensions agent-extensions-set!)
+      (last-response agent-last-response agent-last-response-set!))
+
+    (define (agent-set-messages! ag msgs)
+      (unless (agent? ag)
+        (error "agent-set-messages!: expected an agent" ag))
+      (unless (list? msgs)
+        (error "agent-set-messages!: expected a list of messages" msgs))
+      (agent-messages-set! ag msgs)
+      ag)
 
     (define (agent-code-bindings ag)
       (vector-ref (agent-code-bindings-box ag) 0))
@@ -108,7 +153,28 @@
          (unless (and (exact-integer? max-steps) (> max-steps 0))
            (error "make-agent: max-steps must be a positive integer" max-steps))
          (%make-agent (gen-agent-id) config system-prompt '() memory tools
-                      scheduler (vector '()) 0 max-steps '()))))
+                      scheduler (vector '()) 0 max-steps '() '() #f))))
+
+    (define (agent-use! ag ext)
+      (unless (agent? ag)
+        (error "agent-use!: expected an agent" ag))
+      (unless (agent-extension? ext)
+        (error "agent-use!: expected an agent-extension" ext))
+      (agent-extensions-set! ag (append (agent-extensions ag) (list ext)))
+      (let ((on-attach (agent-extension-on-attach ext)))
+        (when (procedure? on-attach)
+          (on-attach ag)))
+      ag)
+
+    ;; Dynamic extension: injects persistent Code Mode signatures into the
+    ;; trailing runtime context block so Message 0 (system) stays cache-stable.
+    (define (with-code-bindings-context)
+      (make-agent-extension
+        "code-bindings-context"
+        #f
+        (lambda (ag)
+          (code-bindings->context-string (agent-code-bindings ag)))
+        #f #f #f #f))
 
     (define (agent-register-tool! ag t)
       (tool-registry-register! (agent-tools ag) t)
@@ -117,6 +183,15 @@
     (define (agent-add-message! ag msg)
       (agent-messages-set! ag (append (agent-messages ag) (list msg)))
       ag)
+
+    (define (agent-eval! ag code)
+      (unless (agent? ag)
+        (error "agent-eval!: expected an agent" ag))
+      (call-with-values
+        (lambda () (npl-code-eval code (agent-code-bindings ag)))
+        (lambda (result new-bindings)
+          (agent-code-bindings-set! ag new-bindings)
+          result)))
 
     ;; ---- Internal Helpers ----
 
@@ -142,13 +217,98 @@
            (write exn out)
            (get-output-string out)))))
 
+    (define (join-non-empty-sections sections)
+      (let ((out (open-output-string)))
+        (let loop ((xs sections) (first #t))
+          (unless (null? xs)
+            (let ((s (car xs)))
+              (if (and (string? s) (> (string-length s) 0))
+                  (begin
+                    (unless first (write-string "\n\n" out))
+                    (write-string s out)
+                    (loop (cdr xs) #f))
+                  (loop (cdr xs) first)))))
+        (get-output-string out)))
+
+    ;; Appends a transient <runtime_context> suffix to a copy of the last
+    ;; user or tool message so that:
+    ;;   1. Message 0 (system prompt) is 100% immutable (preserves KV/prompt cache).
+    ;;   2. All historical messages 1..N-1 are 100% immutable (full prefix hit).
+    ;;   3. Role alternation remains valid for OpenAI, Mistral, Ollama, and MLX.
+    (define (append-content-to-msg msg suffix)
+      (let* ((role (or (message-role msg) ""))
+             (orig (or (message-content msg) ""))
+             (combined (if (string=? orig "")
+                           suffix
+                           (string-append orig "\n\n" suffix))))
+        (cond
+          ((string=? role "user")
+           (make-user-message combined))
+          ((string=? role "tool")
+           (let ((cid (message-tool-call-id msg))
+                 (name (message-name msg)))
+             (if name
+                 (make-tool-message cid name combined)
+                 (make-tool-message cid combined))))
+          (else #f))))
+
+    (define (attach-dynamic-context msgs dyn-text)
+      (if (string=? dyn-text "")
+          msgs
+          (let ((block (string-append "<runtime_context>\n" dyn-text "\n</runtime_context>")))
+            (if (null? msgs)
+                (list (make-user-message block))
+                (let ((rev (reverse msgs)))
+                  (let ((patched (append-content-to-msg (car rev) block)))
+                    (if patched
+                        (reverse (cons patched (cdr rev)))
+                        (append msgs (list (make-user-message block))))))))))
+
     (define (build-request-messages ag)
-      (let* ((mem-ctx (memory->context-string (agent-memory ag)))
-             (sys-text (if (string=? mem-ctx "")
-                           (agent-system-prompt ag)
-                           (string-append (agent-system-prompt ag)
-                                          "\n\n" mem-ctx))))
-        (cons (make-system-message sys-text) (agent-messages ag))))
+      (let* ((static-sections
+               (map (lambda (ext)
+                      (let ((prov (agent-extension-static-context-provider ext)))
+                        (if (procedure? prov) (prov ag) "")))
+                    (agent-extensions ag)))
+             (sys-text (join-non-empty-sections
+                         (cons (agent-system-prompt ag) static-sections)))
+             (mem-ctx (memory->context-string (agent-memory ag)))
+             (dyn-sections
+               (map (lambda (ext)
+                      (let ((prov (agent-extension-dynamic-context-provider ext)))
+                        (if (procedure? prov) (prov ag) "")))
+                    (agent-extensions ag)))
+             (dyn-text (join-non-empty-sections (cons mem-ctx dyn-sections)))
+             (body-msgs (attach-dynamic-context (agent-messages ag) dyn-text)))
+        (cons (make-system-message sys-text) body-msgs)))
+
+    (define (run-before-turn-hooks! ag)
+      (for-each
+        (lambda (ext)
+          (let ((hook (agent-extension-before-turn ext)))
+            (when (procedure? hook) (hook ag))))
+        (agent-extensions ag)))
+
+    (define (run-after-turn-hooks! ag resp)
+      (for-each
+        (lambda (ext)
+          (let ((hook (agent-extension-after-turn ext)))
+            (when (procedure? hook) (hook ag resp))))
+        (agent-extensions ag)))
+
+    (define (run-before-tool-hooks! ag name args)
+      (for-each
+        (lambda (ext)
+          (let ((hook (agent-extension-before-tool ext)))
+            (when (procedure? hook) (hook ag name args))))
+        (agent-extensions ag)))
+
+    (define (run-after-tool-hooks! ag name args result)
+      (for-each
+        (lambda (ext)
+          (let ((hook (agent-extension-after-tool ext)))
+            (when (procedure? hook) (hook ag name args result))))
+        (agent-extensions ag)))
 
     (define (make-agent-tool-ctx ag)
       (make-tool-context
@@ -158,16 +318,21 @@
         (lambda (prompt)
           (task-join (agent-spawn-subagent ag prompt)))))
 
-    (define (invoke-tool-safely t args ctx)
-      (guard (exn (else
-                    (json->string
-                      (list (cons 'error (format-exception exn))))))
-        (let ((res ((tool-handler t) (or args '()) ctx)))
-          (if (string? res)
-              res
-              (let ((out (open-output-string)))
-                (write res out)
-                (get-output-string out))))))
+    (define (invoke-tool-safely ag t args ctx)
+      (let ((name (tool-name t)))
+        (run-before-tool-hooks! ag name args)
+        (let ((result
+                (guard (exn (else
+                              (json->string
+                                (list (cons 'error (format-exception exn))))))
+                  (let ((res ((tool-handler t) (or args '()) ctx)))
+                    (if (string? res)
+                        res
+                        (let ((out (open-output-string)))
+                          (write res out)
+                          (get-output-string out)))))))
+          (run-after-tool-hooks! ag name args result)
+          result)))
 
     (define (any-requires-approval? ag tool-calls)
       (let loop ((xs tool-calls))
@@ -197,7 +362,7 @@
                        (lambda (dec) (reset (k dec)))))))
              (cond
                ((eq? decision 'approve)
-                (make-tool-message cid name (invoke-tool-safely t args ctx)))
+                (make-tool-message cid name (invoke-tool-safely ag t args ctx)))
                ((eq? decision 'deny)
                 (make-tool-message cid name
                   (json->string (list (cons 'denied #t)
@@ -211,7 +376,7 @@
                 (error "agent-interrupt-resume: expected 'approve, 'deny, or '(override . value)"
                        decision)))))
           (else
-           (make-tool-message cid name (invoke-tool-safely t args ctx))))))
+           (make-tool-message cid name (invoke-tool-safely ag t args ctx))))))
 
     (define (execute-tool-calls! ag tool-calls)
       (let ((ctx (make-agent-tool-ctx ag)))
@@ -231,7 +396,7 @@
                                     (let* ((name (openai-tool-call-name tc))
                                            (t (tool-registry-ref (agent-tools ag) name)))
                                       (if t
-                                          (invoke-tool-safely t (openai-tool-call-arguments tc) ctx)
+                                          (invoke-tool-safely ag t (openai-tool-call-arguments tc) ctx)
                                           (json->string
                                             (list (cons 'error
                                                         (string-append "unknown tool: " name)))))))))
@@ -257,12 +422,15 @@
     (define (agent-step! ag)
       (unless (agent? ag)
         (error "agent-step!: expected an agent" ag))
+      (run-before-turn-hooks! ag)
       (let* ((msgs (build-request-messages ag))
              (schemas (tool-registry->openai-schemas (agent-tools ag)))
              (resp (openai-chat-completion (agent-config ag) msgs schemas))
              (content (openai-response-content resp))
              (tcs (openai-response-tool-calls resp)))
+        (agent-last-response-set! ag resp)
         (agent-step-count-set! ag (+ (agent-step-count ag) 1))
+        (run-after-turn-hooks! ag resp)
         (agent-add-message! ag (make-assistant-message content tcs))
         (if (null? tcs)
             (values 'done (or content ""))
@@ -364,7 +532,7 @@
              (aid (agent-image-ref img 'agent-id (gen-agent-id))))
         (memory-load-alist! mem (agent-image-ref img 'memory '()))
         (%make-agent aid cfg sys msgs mem tools scheduler
-                     (vector code-b) steps max-s ckpts)))
+                     (vector code-b) steps max-s ckpts '() #f)))
 
     (define agent-load-image-string
       (case-lambda
@@ -447,7 +615,9 @@
           (vector (deep-copy-datum (agent-code-bindings ag)))
           (agent-step-count ag)
           (agent-max-steps ag)
-          (deep-copy-datum (agent-checkpoints ag)))))
+          (deep-copy-datum (agent-checkpoints ag))
+          (list-copy (agent-extensions ag))
+          #f)))
 
     ;; ---- Sub-Agent Orchestration ----
 

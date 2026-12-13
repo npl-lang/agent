@@ -115,10 +115,10 @@
     (define make-assistant-message
       (case-lambda
         ((content)
-         (list (cons 'role "assistant") (cons 'content (or content 'null))))
+         (list (cons 'role "assistant") (cons 'content (or content ""))))
         ((content tool-calls)
          (let ((base (list (cons 'role "assistant")
-                           (cons 'content (or content 'null)))))
+                           (cons 'content (or content "")))))
            (if (or (not tool-calls) (null? tool-calls))
                base
                (append base
