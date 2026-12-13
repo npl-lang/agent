@@ -32,13 +32,14 @@
     (define ACP-PROTOCOL-VERSION 1)
 
     (define-record-type <acp-session>
-      (%make-acp-session id agent budget cwd cancelled?)
+      (%make-acp-session id agent budget cwd cancelled? busy?)
       acp-session?
       (id acp-session-id)
       (agent acp-session-agent)
       (budget acp-session-budget)
       (cwd acp-session-cwd)
-      (cancelled? acp-session-cancelled? acp-session-cancelled-set!))
+      (cancelled? acp-session-cancelled? acp-session-cancelled-set!)
+      (busy? acp-session-busy? acp-session-busy-set!))
 
     (define-record-type <acp-server>
       (%make-acp-server app-cfg out-port out-lock state-lock
@@ -164,7 +165,27 @@
             (acp-server-sessions-set! srv (cons (cons sid sess) prev))
             sess))))
 
+    ;; Restrict session IDs to [A-Za-z0-9_-]+ to prevent path traversal
+    ;; outside session-dir (rejects '/', '\', '..', etc.).
+    (define (valid-session-id? sid)
+      (and (string? sid)
+           (> (string-length sid) 0)
+           (let ((len (string-length sid)))
+             (let loop ((i 0))
+               (if (= i len)
+                   #t
+                   (let ((c (string-ref sid i)))
+                     (if (or (and (char>=? c #\a) (char<=? c #\z))
+                             (and (char>=? c #\A) (char<=? c #\Z))
+                             (and (char>=? c #\0) (char<=? c #\9))
+                             (char=? c #\_)
+                             (char=? c #\-))
+                         (loop (+ i 1))
+                         #f)))))))
+
     (define (session-image-path srv sid)
+      (unless (valid-session-id? sid)
+        (error "acp: invalid sessionId" sid))
       (let ((dir (app-config-session-dir (acp-server-app-cfg srv))))
         (path-join dir (string-append sid ".nplimg"))))
 
@@ -180,12 +201,24 @@
                   (loop)
                   cand))))))
 
+    ;; Atomically write session image via a temp file + rename, logging any
+    ;; persistence failure to stderr instead of silently discarding it.
     (define (persist-session! srv sess)
-      (let ((dir (app-config-session-dir (acp-server-app-cfg srv))))
-        (guard (exn (else #f))
+      (let* ((dir (app-config-session-dir (acp-server-app-cfg srv)))
+             (target (session-image-path srv (acp-session-id sess)))
+             (tmp-path (string-append target ".tmp." (next-id! (acp-server-seq srv) "w"))))
+        (guard (exn (else
+                      (guard (e2 (else #f)) (when (fs-file? tmp-path) (fs-delete-file tmp-path)))
+                      (write-string "[npl-agent acp] failed to persist session " (current-error-port))
+                      (write-string (acp-session-id sess) (current-error-port))
+                      (write-string ": " (current-error-port))
+                      (write-string (if (error-object? exn) (error-object-message exn) "io error")
+                                    (current-error-port))
+                      (newline (current-error-port))
+                      #f))
           (make-directory* dir)
-          (agent-dump-image (acp-session-agent sess)
-                            (session-image-path srv (acp-session-id sess)))
+          (agent-dump-image (acp-session-agent sess) tmp-path)
+          (fs-rename tmp-path target)
           #t)))
 
     (define (track-active-task! srv task)
@@ -215,12 +248,13 @@
           "acp-bridge"
           #f #f #f
           #f
-          (lambda (_ag _resp) ; after-turn -> usage_update
-            (let ((sum (budget-summary budget)))
-              (send-session-update! srv sid
-                (list (cons 'sessionUpdate "usage_update")
-                      (cons 'used (cdr (assq 'total-tokens sum)))
-                      (cons 'size (or (cdr (assq 'max-total-tokens sum)) 128000))))))
+          (lambda (cur-ag _resp) ; after-turn -> usage_update (primary session agent only)
+            (when (eq? cur-ag ag)
+              (let ((sum (budget-summary budget)))
+                (send-session-update! srv sid
+                  (list (cons 'sessionUpdate "usage_update")
+                        (cons 'used (cdr (assq 'total-tokens sum)))
+                        (cons 'size (or (cdr (assq 'max-total-tokens sum)) 128000)))))))
           (lambda (cur-ag call-id name args) ; before-tool -> tool_call
             (let ((tcid (string-append (agent-id cur-ag) ":" (or call-id name))))
               (send-session-update! srv sid
@@ -305,7 +339,7 @@
           (lambda () (build-configured-agent cfg))
           (lambda (ag budget)
             (attach-acp-bridge! srv sid ag budget)
-            (let ((sess (%make-acp-session sid ag budget cwd #f)))
+            (let ((sess (%make-acp-session sid ag budget cwd #f #f)))
               (register-session! srv sess)
               (send-result! srv id
                 (list (cons 'sessionId sid))))))))
@@ -336,6 +370,8 @@
         (cond
           ((not (and (string? sid) (> (string-length sid) 0)))
            (send-error! srv id -32602 "session/load requires sessionId"))
+          ((not (valid-session-id? sid))
+           (send-error! srv id -32602 "Invalid sessionId: must match [A-Za-z0-9_-]+"))
           ((find-session srv sid)
            => (lambda (sess)
                 (replay-session-history! srv sid (acp-session-agent sess))
@@ -351,19 +387,9 @@
                     (budget (make-agent-budget (app-config-budget-max-tokens cfg)
                                                #f
                                                (app-config-budget-max-steps cfg)))
-                    (tools (if (app-config-enable-fs? cfg)
-                               (make-standard-tool-registry cwd)
-                               (make-standard-tool-registry)))
-                    (_ (when (app-config-enable-subagent? cfg)
-                         (tool-registry-register! tools (make-subagent-tool))))
-                    (ag (agent-load-image (session-image-path srv sid)
-                                          (app-config-api-key cfg)
-                                          tools
-                                          (make-agent-scheduler (app-config-concurrency cfg))
-                                          (app-config-base-url cfg))))
-               (attach-configured-capabilities! ag cfg budget)
+                    (ag (load-configured-agent-image (session-image-path srv sid) cfg budget)))
                (attach-acp-bridge! srv sid ag budget)
-               (register-session! srv (%make-acp-session sid ag budget cwd #f))
+               (register-session! srv (%make-acp-session sid ag budget cwd #f #f))
                (replay-session-history! srv sid ag)
                (send-result! srv id '()))))
           (else
@@ -412,19 +438,41 @@
                   (send-result! srv id
                     (list (cons 'stopReason "end_turn")))))))))
 
+    (define (acquire-session-prompt! srv sess)
+      (with-mutex (acp-server-state-lock srv)
+        (lambda ()
+          (if (acp-session-busy? sess)
+              #f
+              (begin
+                (acp-session-busy-set! sess #t)
+                #t)))))
+
+    (define (release-session-prompt! srv sess)
+      (with-mutex (acp-server-state-lock srv)
+        (lambda ()
+          (acp-session-busy-set! sess #f))))
+
     (define (handle-session-prompt! srv id params async?)
       (let* ((sid (jref params 'sessionId #f))
              (sess (and (string? sid) (find-session srv sid))))
-        (if (not sess)
-            (send-error! srv id -32002 (string-append "Unknown session: " (or sid "")))
-            (let ((prompt-text (extract-prompt-text (jref params 'prompt '#()))))
-              (if async?
-                  (let ((task (scheduler-spawn (acp-server-prompt-sched srv)
-                                (string-append "acp-prompt:" sid)
-                                (lambda ()
-                                  (execute-session-prompt! srv id sess prompt-text)))))
-                    (track-active-task! srv task))
-                  (execute-session-prompt! srv id sess prompt-text))))))
+        (cond
+          ((not sess)
+           (send-error! srv id -32002 (string-append "Unknown session: " (or sid ""))))
+          ((not (acquire-session-prompt! srv sess))
+           (send-error! srv id -32000 (string-append "Session already has an active prompt: " sid)))
+          (else
+           (let* ((prompt-text (extract-prompt-text (jref params 'prompt '#())))
+                  (run-thunk (lambda ()
+                              (dynamic-wind
+                                (lambda () (values))
+                                (lambda () (execute-session-prompt! srv id sess prompt-text))
+                                (lambda () (release-session-prompt! srv sess))))))
+             (if async?
+                 (let ((task (scheduler-spawn (acp-server-prompt-sched srv)
+                               (string-append "acp-prompt:" sid)
+                               run-thunk)))
+                   (track-active-task! srv task))
+                 (run-thunk)))))))
 
     (define (handle-session-cancel! srv params)
       (let* ((sid (jref params 'sessionId #f))

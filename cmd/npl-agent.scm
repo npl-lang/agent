@@ -251,12 +251,11 @@
                              (guard (exn (else (display "load error: ")
                                                (display (format-err exn)) (newline)
                                                #f))
-                               (let ((ag2 (agent-load-image path
-                                                            (app-config-api-key app-cfg)
+                               (load-configured-agent-image path
+                                                            app-cfg
+                                                            budget
                                                             (agent-tools current-ag)
-                                                            (agent-scheduler current-ag)
-                                                            (app-config-base-url app-cfg))))
-                                 (attach-configured-capabilities! ag2 app-cfg budget)))))
+                                                            (agent-scheduler current-ag)))))
                        (if loaded
                            (begin
                              (display "Loaded ") (display path)
@@ -291,8 +290,16 @@
       (lambda () (build-configured-agent app-cfg))
       (lambda (ag _budget)
         (let ((ans (agent-run! ag prompt)))
-          (display (if (string? ans) ans ""))
-          (newline))))))
+          (cond
+            ((agent-interrupt? ans)
+             (write-string "Error: tool approval required for: " (current-error-port))
+             (write-string (agent-interrupt-tool-name ans) (current-error-port))
+             (write-string " (use interactive `chat` mode to approve)" (current-error-port))
+             (newline (current-error-port))
+             (exit 1))
+            (else
+             (display (if (string? ans) ans ""))
+             (newline))))))))
 
 (define (main)
   (let ((raw-args (if (pair? (command-line)) (cdr (command-line)) '())))

@@ -20,4 +20,7 @@
     (agent-demo "examples/agent-demo.scm")
     (agent-chat "examples/agent-chat.scm"))
   (tests
-    "tests/unit/agent-test.scm"))
+    "tests/unit/core-test.scm"
+    "tests/unit/config-test.scm"
+    "tests/unit/runtime-e2e-test.scm"
+    "tests/unit/acp-test.scm"))
