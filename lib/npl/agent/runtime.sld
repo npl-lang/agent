@@ -2,19 +2,23 @@
 ;;
 ;; Combines:
 ;;   - OpenAI /v1/chat/completions ReAct loop with prefix-cache-safe context injection
-;;   - Composable Pi-agent-style extensions (`agent-use!` + lifecycle hooks)
+;;   - Composable Pi-agent-style extensions (`agent-use!` + lifecycle & LLM hooks)
 ;;   - Concurrent virtual-thread tool execution & sub-agent orchestration
+;;   - Cooperative cancellation (`agent-cancel!` / `agent-cancelled?`)
 ;;   - Delimited-continuation (shift/reset) HITL interrupt & resume
 ;;   - NPL-object-native session memory & persistent Code-Mode bindings
 ;;   - Checkpoints, session forking, and portable cross-machine image dump/load
 (define-library (npl agent runtime)
   (export make-agent agent?
-          agent-id agent-config agent-system-prompt
+          agent-id agent-config agent-set-config! agent-system-prompt
           agent-messages agent-set-messages!
           agent-memory agent-tools agent-scheduler
-          agent-code-bindings agent-step-count agent-max-steps
+          agent-code-bindings agent-step-count agent-max-steps agent-set-max-steps!
           agent-checkpoints agent-last-response
           agent-extensions agent-use!
+          agent-add-llm-hook! agent-llm-complete! agent-build-request-messages
+          agent-cancel! agent-reset-cancel! agent-cancelled?
+          agent-cancelled-error? agent-cancelled-agent-id
           make-agent-extension agent-extension? agent-extension-name
           with-code-bindings-context
           agent-register-tool! agent-add-message! agent-eval!
@@ -51,6 +55,18 @@
               (string-append "agent-" (number->string new))
               (loop)))))
 
+    (define (atomic-box-set! box val)
+      (let loop ()
+        (let* ((old (atomic-box-ref box (memory-order acquire)))
+               (cur (atomic-box-compare-and-swap!
+                      box old val (memory-order acquire-release))))
+          (unless (eq? cur old) (loop)))))
+
+    (define-record-type <agent-cancelled-error>
+      (make-agent-cancelled-error agent-id)
+      agent-cancelled-error?
+      (agent-id agent-cancelled-agent-id))
+
     (define-record-type <agent-interrupt>
       (make-agent-interrupt call-id tool-name tool-args resume)
       agent-interrupt?
@@ -76,6 +92,11 @@
     ;; 7-arg form treats `context-provider` as dynamic (tail-injected, prefix-cache safe).
     ;; 8-arg form separates `static-context-provider` (system prompt) and
     ;; `dynamic-context-provider` (tail-injected runtime context).
+    ;; Hook signatures:
+    ;;   before-turn : (lambda (ag) ...)
+    ;;   after-turn  : (lambda (ag resp) ...)
+    ;;   before-tool : (lambda (ag call-id name args) ...)
+    ;;   after-tool  : (lambda (ag call-id name args result ok?) ...)
     (define make-agent-extension
       (case-lambda
         ((name on-attach dynamic-context-provider before-turn after-turn before-tool after-tool)
@@ -92,7 +113,8 @@
     (define-record-type <agent>
       (%make-agent id config system-prompt messages memory tools
                    scheduler code-bindings-box step-count max-steps
-                   checkpoints extensions last-response)
+                   checkpoints extensions llm-hooks last-response
+                   cancelled-box parent-cancel-fn)
       agent?
       (id agent-id)
       (config agent-config agent-config-set!)
@@ -106,7 +128,26 @@
       (max-steps agent-max-steps agent-max-steps-set!)
       (checkpoints agent-checkpoints agent-checkpoints-set!)
       (extensions agent-extensions agent-extensions-set!)
-      (last-response agent-last-response agent-last-response-set!))
+      (llm-hooks agent-llm-hooks agent-llm-hooks-set!)
+      (last-response agent-last-response agent-last-response-set!)
+      (cancelled-box agent-cancelled-box)
+      (parent-cancel-fn agent-parent-cancel-fn))
+
+    (define (agent-set-config! ag cfg)
+      (unless (agent? ag)
+        (error "agent-set-config!: expected an agent" ag))
+      (unless (openai-config? cfg)
+        (error "agent-set-config!: expected an openai-config" cfg))
+      (agent-config-set! ag cfg)
+      ag)
+
+    (define (agent-set-max-steps! ag max-steps)
+      (unless (agent? ag)
+        (error "agent-set-max-steps!: expected an agent" ag))
+      (unless (and (exact-integer? max-steps) (> max-steps 0))
+        (error "agent-set-max-steps!: max-steps must be a positive integer" max-steps))
+      (agent-max-steps-set! ag max-steps)
+      ag)
 
     (define (agent-set-messages! ag msgs)
       (unless (agent? ag)
@@ -121,6 +162,27 @@
 
     (define (agent-code-bindings-set! ag bindings)
       (vector-set! (agent-code-bindings-box ag) 0 bindings))
+
+    (define (agent-cancel! ag)
+      (unless (agent? ag)
+        (error "agent-cancel!: expected an agent" ag))
+      (atomic-box-set! (agent-cancelled-box ag) #t)
+      ag)
+
+    (define (agent-reset-cancel! ag)
+      (unless (agent? ag)
+        (error "agent-reset-cancel!: expected an agent" ag))
+      (atomic-box-set! (agent-cancelled-box ag) #f)
+      ag)
+
+    (define (agent-cancelled? ag)
+      (or (atomic-box-ref (agent-cancelled-box ag) (memory-order acquire))
+          (let ((pf (agent-parent-cancel-fn ag)))
+            (and (procedure? pf) (pf)))))
+
+    (define (check-cancelled! ag)
+      (when (agent-cancelled? ag)
+        (raise (make-agent-cancelled-error (agent-id ag)))))
 
     (define make-agent
       (case-lambda
@@ -153,7 +215,8 @@
          (unless (and (exact-integer? max-steps) (> max-steps 0))
            (error "make-agent: max-steps must be a positive integer" max-steps))
          (%make-agent (gen-agent-id) config system-prompt '() memory tools
-                      scheduler (vector '()) 0 max-steps '() '() #f))))
+                      scheduler (vector '()) 0 max-steps '() '() '() #f
+                      (make-atomic-box #f) #f))))
 
     (define (agent-use! ag ext)
       (unless (agent? ag)
@@ -164,6 +227,18 @@
       (let ((on-attach (agent-extension-on-attach ext)))
         (when (procedure? on-attach)
           (on-attach ag)))
+      ag)
+
+    ;; Register LLM-request-level hooks:
+    ;;   before-llm : (lambda (ag msgs schemas) ...)
+    ;;   after-llm  : (lambda (ag msgs schemas resp) ...)
+    ;; Invoked for every model completion made by the agent, including auxiliary
+    ;; calls such as LLM-mode compaction.
+    (define (agent-add-llm-hook! ag before-llm after-llm)
+      (unless (agent? ag)
+        (error "agent-add-llm-hook!: expected an agent" ag))
+      (agent-llm-hooks-set! ag
+        (append (agent-llm-hooks ag) (list (cons before-llm after-llm))))
       ag)
 
     ;; Dynamic extension: injects persistent Code Mode signatures into the
@@ -235,22 +310,27 @@
     ;;   1. Message 0 (system prompt) is 100% immutable (preserves KV/prompt cache).
     ;;   2. All historical messages 1..N-1 are 100% immutable (full prefix hit).
     ;;   3. Role alternation remains valid for OpenAI, Mistral, Ollama, and MLX.
+    ;; Returns #f for structured non-string content (e.g. content-part vectors)
+    ;; so callers fall back to appending a separate user message.
     (define (append-content-to-msg msg suffix)
-      (let* ((role (or (message-role msg) ""))
-             (orig (or (message-content msg) ""))
-             (combined (if (string=? orig "")
-                           suffix
-                           (string-append orig "\n\n" suffix))))
-        (cond
-          ((string=? role "user")
-           (make-user-message combined))
-          ((string=? role "tool")
-           (let ((cid (message-tool-call-id msg))
-                 (name (message-name msg)))
-             (if name
-                 (make-tool-message cid name combined)
-                 (make-tool-message cid combined))))
-          (else #f))))
+      (let ((role (or (message-role msg) ""))
+            (raw-content (message-content msg)))
+        (if (not (or (not raw-content) (string? raw-content)))
+            #f
+            (let* ((orig (or raw-content ""))
+                   (combined (if (string=? orig "")
+                                 suffix
+                                 (string-append orig "\n\n" suffix))))
+              (cond
+                ((string=? role "user")
+                 (make-user-message combined))
+                ((string=? role "tool")
+                 (let ((cid (message-tool-call-id msg))
+                       (name (message-name msg)))
+                   (if name
+                       (make-tool-message cid name combined)
+                       (make-tool-message cid combined))))
+                (else #f))))))
 
     (define (attach-dynamic-context msgs dyn-text)
       (if (string=? dyn-text "")
@@ -282,6 +362,33 @@
              (body-msgs (attach-dynamic-context (agent-messages ag) dyn-text)))
         (cons (make-system-message sys-text) body-msgs)))
 
+    (define (agent-build-request-messages ag)
+      (unless (agent? ag)
+        (error "agent-build-request-messages: expected an agent" ag))
+      (build-request-messages ag))
+
+    ;; Execute an OpenAI chat completion through the agent's LLM hooks
+    ;; (such as budget enforcement and usage accounting).
+    (define agent-llm-complete!
+      (case-lambda
+        ((ag msgs) (agent-llm-complete! ag msgs '()))
+        ((ag msgs schemas)
+         (unless (agent? ag)
+           (error "agent-llm-complete!: expected an agent" ag))
+         (check-cancelled! ag)
+         (for-each
+           (lambda (h)
+             (let ((before (car h)))
+               (when (procedure? before) (before ag msgs schemas))))
+           (agent-llm-hooks ag))
+         (let ((resp (openai-chat-completion (agent-config ag) msgs schemas)))
+           (for-each
+             (lambda (h)
+               (let ((after (cdr h)))
+                 (when (procedure? after) (after ag msgs schemas resp))))
+             (agent-llm-hooks ag))
+           resp))))
+
     (define (run-before-turn-hooks! ag)
       (for-each
         (lambda (ext)
@@ -296,18 +403,18 @@
             (when (procedure? hook) (hook ag resp))))
         (agent-extensions ag)))
 
-    (define (run-before-tool-hooks! ag name args)
+    (define (run-before-tool-hooks! ag call-id name args)
       (for-each
         (lambda (ext)
           (let ((hook (agent-extension-before-tool ext)))
-            (when (procedure? hook) (hook ag name args))))
+            (when (procedure? hook) (hook ag call-id name args))))
         (agent-extensions ag)))
 
-    (define (run-after-tool-hooks! ag name args result)
+    (define (run-after-tool-hooks! ag call-id name args result ok?)
       (for-each
         (lambda (ext)
           (let ((hook (agent-extension-after-tool ext)))
-            (when (procedure? hook) (hook ag name args result))))
+            (when (procedure? hook) (hook ag call-id name args result ok?))))
         (agent-extensions ag)))
 
     (define (make-agent-tool-ctx ag)
@@ -318,21 +425,27 @@
         (lambda (prompt)
           (task-join (agent-spawn-subagent ag prompt)))))
 
-    (define (invoke-tool-safely ag t args ctx)
+    (define (invoke-tool-safely ag call-id t args ctx)
       (let ((name (tool-name t)))
-        (run-before-tool-hooks! ag name args)
-        (let ((result
-                (guard (exn (else
-                              (json->string
-                                (list (cons 'error (format-exception exn))))))
-                  (let ((res ((tool-handler t) (or args '()) ctx)))
-                    (if (string? res)
-                        res
-                        (let ((out (open-output-string)))
-                          (write res out)
-                          (get-output-string out)))))))
-          (run-after-tool-hooks! ag name args result)
-          result)))
+        (run-before-tool-hooks! ag call-id name args)
+        (call-with-values
+          (lambda ()
+            (guard (exn (else
+                          (values
+                            (json->string
+                              (list (cons 'error (format-exception exn))))
+                            #f)))
+              (let ((res ((tool-handler t) (or args '()) ctx)))
+                (values
+                  (if (string? res)
+                      res
+                      (let ((out (open-output-string)))
+                        (write res out)
+                        (get-output-string out)))
+                  #t))))
+          (lambda (result ok?)
+            (run-after-tool-hooks! ag call-id name args result ok?)
+            result))))
 
     (define (any-requires-approval? ag tool-calls)
       (let loop ((xs tool-calls))
@@ -352,8 +465,10 @@
              (t (tool-registry-ref (agent-tools ag) name)))
         (cond
           ((not t)
-           (make-tool-message cid name
-             (json->string (list (cons 'error (string-append "unknown tool: " name))))))
+           (let ((err-json (json->string (list (cons 'error (string-append "unknown tool: " name))))))
+             (run-before-tool-hooks! ag cid name args)
+             (run-after-tool-hooks! ag cid name args err-json #f)
+             (make-tool-message cid name err-json)))
           ((tool-requires-approval? t)
            (let ((decision
                    (shift k
@@ -362,11 +477,13 @@
                        (lambda (dec) (reset (k dec)))))))
              (cond
                ((eq? decision 'approve)
-                (make-tool-message cid name (invoke-tool-safely ag t args ctx)))
+                (make-tool-message cid name (invoke-tool-safely ag cid t args ctx)))
                ((eq? decision 'deny)
-                (make-tool-message cid name
-                  (json->string (list (cons 'denied #t)
-                                      (cons 'reason "denied by operator")))))
+                (let ((denied-json (json->string (list (cons 'denied #t)
+                                                       (cons 'reason "denied by operator")))))
+                  (run-before-tool-hooks! ag cid name args)
+                  (run-after-tool-hooks! ag cid name args denied-json #f)
+                  (make-tool-message cid name denied-json)))
                ((and (pair? decision) (eq? (car decision) 'override))
                 (make-tool-message cid name
                   (if (string? (cdr decision))
@@ -376,7 +493,7 @@
                 (error "agent-interrupt-resume: expected 'approve, 'deny, or '(override . value)"
                        decision)))))
           (else
-           (make-tool-message cid name (invoke-tool-safely ag t args ctx))))))
+           (make-tool-message cid name (invoke-tool-safely ag cid t args ctx))))))
 
     (define (execute-tool-calls! ag tool-calls)
       (let ((ctx (make-agent-tool-ctx ag)))
@@ -385,21 +502,28 @@
             ;; Sequential in the agent's own continuation so shift/reset works.
             (for-each
               (lambda (tc)
+                (check-cancelled! ag)
                 (let ((msg (execute-single-tool-with-hitl ag tc ctx)))
                   (agent-add-message! ag msg)))
               tool-calls)
             ;; Multiple non-HITL tool calls run concurrently on virtual threads.
             (let* ((thunks
                      (map (lambda (tc)
-                            (cons (openai-tool-call-id tc)
-                                  (lambda ()
-                                    (let* ((name (openai-tool-call-name tc))
-                                           (t (tool-registry-ref (agent-tools ag) name)))
-                                      (if t
-                                          (invoke-tool-safely ag t (openai-tool-call-arguments tc) ctx)
-                                          (json->string
-                                            (list (cons 'error
-                                                        (string-append "unknown tool: " name)))))))))
+                            (let ((cid (openai-tool-call-id tc)))
+                              (cons cid
+                                    (lambda ()
+                                      (let* ((name (openai-tool-call-name tc))
+                                             (args (openai-tool-call-arguments tc))
+                                             (t (tool-registry-ref (agent-tools ag) name)))
+                                        (if t
+                                            (invoke-tool-safely ag cid t args ctx)
+                                            (let ((err-json
+                                                    (json->string
+                                                      (list (cons 'error
+                                                                  (string-append "unknown tool: " name))))))
+                                              (run-before-tool-hooks! ag cid name args)
+                                              (run-after-tool-hooks! ag cid name args err-json #f)
+                                              err-json)))))))
                           tool-calls))
                    (results (scheduler-run-tools (agent-scheduler ag) thunks)))
               (for-each
@@ -422,20 +546,24 @@
     (define (agent-step! ag)
       (unless (agent? ag)
         (error "agent-step!: expected an agent" ag))
+      (check-cancelled! ag)
       (run-before-turn-hooks! ag)
+      (check-cancelled! ag)
       (let* ((msgs (build-request-messages ag))
              (schemas (tool-registry->openai-schemas (agent-tools ag)))
-             (resp (openai-chat-completion (agent-config ag) msgs schemas))
+             (resp (agent-llm-complete! ag msgs schemas))
              (content (openai-response-content resp))
              (tcs (openai-response-tool-calls resp)))
         (agent-last-response-set! ag resp)
         (agent-step-count-set! ag (+ (agent-step-count ag) 1))
         (run-after-turn-hooks! ag resp)
         (agent-add-message! ag (make-assistant-message content tcs))
+        (check-cancelled! ag)
         (if (null? tcs)
             (values 'done (or content ""))
             (begin
               (execute-tool-calls! ag tcs)
+              (check-cancelled! ag)
               (values 'continue #f)))))
 
     ;; Runs the agent on `user-prompt` (or continues from existing messages if
@@ -447,10 +575,12 @@
         ((ag user-prompt)
          (unless (agent? ag)
            (error "agent-run!: expected an agent" ag))
+         (check-cancelled! ag)
          (when (string? user-prompt)
            (agent-add-message! ag (make-user-message user-prompt)))
          (reset
            (let loop ((turns 0))
+             (check-cancelled! ag)
              (when (>= turns (agent-max-steps ag))
                (error "agent-run!: exceeded max-steps" (agent-max-steps ag)))
              (call-with-values
@@ -532,7 +662,8 @@
              (aid (agent-image-ref img 'agent-id (gen-agent-id))))
         (memory-load-alist! mem (agent-image-ref img 'memory '()))
         (%make-agent aid cfg sys msgs mem tools scheduler
-                     (vector code-b) steps max-s ckpts '() #f)))
+                     (vector code-b) steps max-s ckpts '() '() #f
+                     (make-atomic-box #f) #f)))
 
     (define agent-load-image-string
       (case-lambda
@@ -617,7 +748,10 @@
           (agent-max-steps ag)
           (deep-copy-datum (agent-checkpoints ag))
           (list-copy (agent-extensions ag))
-          #f)))
+          (list-copy (agent-llm-hooks ag))
+          #f
+          (make-atomic-box #f)
+          (lambda () (agent-cancelled? ag)))))
 
     ;; ---- Sub-Agent Orchestration ----
 

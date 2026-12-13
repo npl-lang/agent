@@ -192,9 +192,13 @@
         (error "random: expected a positive exact integer" n))
       (modulo (prng-next-bits!) n))
 
+    ;; Isolate sandbox stdout so (display ...) / (write ...) inside npl_eval
+    ;; never leaks raw text onto protocol transports such as ACP stdio.
     (define (eval-in-sandbox expr env)
-      (let ((fn (eval (list 'lambda '(random random-real random-seed!) expr) env)))
-        (fn npl-random npl-random-real npl-random-seed!)))
+      (let ((sink (open-output-string)))
+        (parameterize ((current-output-port sink))
+          (let ((fn (eval (list 'lambda '(random random-real random-seed!) expr) env)))
+            (fn npl-random npl-random-real npl-random-seed!)))))
 
     (define (bindings-set bindings sym entry)
       (let loop ((rest bindings) (acc '()) (found #f))

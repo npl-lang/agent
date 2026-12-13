@@ -8,7 +8,8 @@
 ;;   - (npl agent scheduler) : Virtual-thread bounded scheduler & fan-out/race
 ;;   - (npl agent image)     : Portable S-expression session image codec
 ;;   - (npl agent runtime)   : ReAct harness, prefix-cache-safe extensions (`agent-use!`),
-;;                             HITL shift/reset interrupts, checkpoints, sub-agents
+;;                             cooperative cancellation, HITL shift/reset interrupts,
+;;                             checkpoints, sub-agents
 ;;   - (npl agent budget)    : Token, step, and cost budget guard
 ;;   - (npl agent compact)   : Deterministic & LLM session compaction
 ;;   - (npl agent skills)    : AGENTS.md & .agents/skills progressive loader
@@ -85,12 +86,15 @@
 
     ;; Core agent runtime & composable extensions
     make-agent agent?
-    agent-id agent-config agent-system-prompt
+    agent-id agent-config agent-set-config! agent-system-prompt
     agent-messages agent-set-messages!
     agent-memory agent-tools agent-scheduler
-    agent-code-bindings agent-step-count agent-max-steps
+    agent-code-bindings agent-step-count agent-max-steps agent-set-max-steps!
     agent-checkpoints agent-last-response
     agent-extensions agent-use!
+    agent-add-llm-hook! agent-llm-complete! agent-build-request-messages
+    agent-cancel! agent-reset-cancel! agent-cancelled?
+    agent-cancelled-error? agent-cancelled-agent-id
     make-agent-extension agent-extension? agent-extension-name
     with-code-bindings-context
     agent-register-tool! agent-add-message! agent-eval!
@@ -112,6 +116,7 @@
     budget-summary budget-record-usage! budget-check!
     budget-exceeded-error? budget-exceeded-reason budget-exceeded-summary
     estimate-text-tokens estimate-messages-tokens
+    estimate-request-tokens estimate-response-completion-tokens
     with-budget-guard
 
     ;; Session compaction
@@ -139,6 +144,7 @@
     app-config-compact-threshold app-config-compact-keep app-config-compact-mode
     app-config-enable-fs? app-config-enable-skills? app-config-enable-subagent?
     app-config-load-image app-config-profile-name app-config-config-path
+    app-config-explicit-keys
     app-config-with-workspace
     app-config->openai-config
     app-config->alist
