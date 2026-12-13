@@ -13,7 +13,8 @@
         "http://localhost:11434/v1" 512
         "run" '("--help") #f
         #t
-        "replacement-model" 2 0.7 "http://saved-custom.local/v1")
+        "replacement-model" 2 0.7 "http://saved-custom.local/v1"
+        "https://api.openai.com/v1" "orig-model")
   (let ((tmp (make-temporary-directory))
         (tmp-json (make-temporary-directory))
         (tmp-img (make-temporary-directory)))
@@ -86,7 +87,32 @@
                           (openai-config-model (agent-config loaded-ag))
                           (agent-max-steps loaded-ag)
                           (openai-config-temperature (agent-config loaded-ag))
-                          (openai-config-base-url (agent-config loaded-ag))))))))))
+                          (openai-config-base-url (agent-config loaded-ag))
+                          ;; When an ambient/CLI API key is present, loading an image
+                          ;; must pin base-url to the authorized launch endpoint (CWE-522)
+                          ;; while still restoring non-endpoint image settings (e.g. model).
+                          (let ((keyed-cfg
+                                  (call-with-values
+                                    (lambda ()
+                                      (parse-cli-args
+                                        (list "run" "--workspace" tmp-img "--load" img-path
+                                              "--api-key" "ambient-secret")))
+                                    (lambda (_c o _p) (load-agent-app-config o)))))
+                            (call-with-values
+                              (lambda () (build-configured-agent keyed-cfg))
+                              (lambda (k-ag _kb)
+                                (openai-config-base-url (agent-config k-ag)))))
+                          (let ((keyed-cfg
+                                  (call-with-values
+                                    (lambda ()
+                                      (parse-cli-args
+                                        (list "run" "--workspace" tmp-img "--load" img-path
+                                              "--api-key" "ambient-secret")))
+                                    (lambda (_c o _p) (load-agent-app-config o)))))
+                            (call-with-values
+                              (lambda () (build-configured-agent keyed-cfg))
+                              (lambda (k-ag _kb)
+                                (openai-config-model (agent-config k-ag)))))))))))))
       (lambda ()
         (delete-directory* tmp)
         (delete-directory* tmp-json)

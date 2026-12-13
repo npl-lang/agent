@@ -112,7 +112,7 @@
       (lambda () (values))
       (lambda ()
         (test-equal "e2e-acp-v1-lifecycle-security-reentrancy-and-cancel"
-          (list 1 #t -32600 #t #t #t "end_turn" #t #t #t -32602 -32603 #t -32000 "cancelled")
+          (list 1 #t -32600 #t #t #t "end_turn" #t #t #t -32602 -32603 -32602 #t -32000 "cancelled")
           (let ((tmp (make-temporary-directory)))
             (dynamic-wind
               (lambda () (values))
@@ -184,12 +184,15 @@
                             "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"session/load\",\"params\":{\"sessionId\":\"corrupt\",\"cwd\":\""
                             tmp "\"}}"))
                         (acp-handle-line! srv2
+                          "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"session/prompt\",\"params\":{\"sessionId\":5,\"prompt\":[]}}")
+                        (acp-handle-line! srv2
                           "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"authenticate\",\"params\":{}}")
                         (let* ((raw3 (get-output-string out3))
                                (lines3 (parse-json-lines raw3))
                                (sid2 (jref (jref (find-by-id lines3 11) 'result '()) 'sessionId ""))
                                (traversal-code (jref (jref (find-by-id lines3 12) 'error '()) 'code 0))
                                (corrupt-code (jref (jref (find-by-id lines3 13) 'error '()) 'code 0))
+                               (bad-sid-code (jref (jref (find-by-id lines3 15) 'error '()) 'code 0))
                                (still-alive? (if (assq 'result (find-by-id lines3 14)) #t #f))
                                ;; 4. Concurrent prompt on same session rejected (-32000),
                                ;;    and live session/cancel interrupts running SLOW_TASK -> "cancelled".
@@ -222,6 +225,7 @@
                                   (not (string=? sid sid2))
                                   traversal-code
                                   corrupt-code
+                                  bad-sid-code
                                   still-alive?
                                   busy-code
                                   cancel-reason))))))))

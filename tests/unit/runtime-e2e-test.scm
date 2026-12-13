@@ -284,29 +284,45 @@
             (agent-run! ag "DELEGATE_TASK")))
 
         (test-equal "e2e-hitl-shift-reset-interrupt"
-          (list #t "deploy_release" "deploy-aborted" "deploy-finished:deployed-v1.2")
+          (list #t "deploy_release" "deploy-aborted" "deploy-finished:deployed-v1.2" #t #f "tool")
           (let* ((cfg (make-openai-config base-url "test-secret-key" "mock-gpt"))
+                 (ran-cancelled? (make-atomic-box #f))
                  (make-deploy-tools
-                   (lambda ()
+                   (lambda (track-cancel?)
                      (let ((reg (make-standard-tool-registry)))
                        (tool-registry-register! reg
                          (make-tool "deploy_release" "Deploy a release version"
                            (list (cons 'type "object")
                                  (cons 'properties (list (cons 'version (list (cons 'type "string"))))))
                            (lambda (args ctx)
+                             (when track-cancel?
+                               (atomic-box-compare-and-swap! ran-cancelled? #f #t (memory-order acquire-release)))
                              (string-append "deployed-" (cdr (assq 'version args))))
                            #t))
                        reg)))
-                 (ag1 (make-agent cfg "Deploy agent." (make-deploy-tools)))
+                 (ag1 (make-agent cfg "Deploy agent." (make-deploy-tools #f)))
                  (intr1 (agent-run! ag1 "DEPLOY_TASK"))
                  (res-deny ((agent-interrupt-resume intr1) 'deny))
-                 (ag2 (make-agent cfg "Deploy agent." (make-deploy-tools)))
+                 (ag2 (make-agent cfg "Deploy agent." (make-deploy-tools #f)))
                  (intr2 (agent-run! ag2 "DEPLOY_TASK"))
-                 (res-approve ((agent-interrupt-resume intr2) 'approve)))
+                 (res-approve ((agent-interrupt-resume intr2) 'approve))
+                 ;; Cancelled while suspended: approving must NOT execute handler,
+                 ;; and must record a cancelled tool result in history.
+                 (ag3 (make-agent cfg "Deploy agent." (make-deploy-tools #t)))
+                 (intr3 (agent-run! ag3 "DEPLOY_TASK"))
+                 (_ (agent-cancel! ag3))
+                 (cancelled-ok?
+                   (guard (exn ((agent-cancelled-error? exn) #t))
+                     ((agent-interrupt-resume intr3) 'approve)
+                     #f))
+                 (last-role-ag3 (message-role (car (reverse (agent-messages ag3))))))
             (list (agent-interrupt? intr1)
                   (agent-interrupt-tool-name intr1)
                   res-deny
-                  res-approve)))
+                  res-approve
+                  cancelled-ok?
+                  (atomic-box-ref ran-cancelled? (memory-order acquire))
+                  last-role-ag3)))
 
         (test-equal "e2e-composable-budget-compact-and-skills"
           (list "skill-body:Run npl --locked test first." 40 2 #t #t #t #t #t #t)
