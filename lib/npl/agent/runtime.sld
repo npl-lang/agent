@@ -376,18 +376,29 @@
          (unless (agent? ag)
            (error "agent-llm-complete!: expected an agent" ag))
          (check-cancelled! ag)
-         (for-each
-           (lambda (h)
-             (let ((before (car h)))
-               (when (procedure? before) (before ag msgs schemas))))
-           (agent-llm-hooks ag))
-         (let ((resp (openai-chat-completion (agent-config ag) msgs schemas)))
-           (for-each
-             (lambda (h)
-               (let ((after (cdr h)))
-                 (when (procedure? after) (after ag msgs schemas resp))))
-             (agent-llm-hooks ag))
-           resp))))
+         (let ((ran-hooks '()))
+           (guard (exn (else
+                         (for-each
+                           (lambda (h)
+                             (let ((after (cdr h)))
+                               (when (procedure? after)
+                                 (guard (_e (else #f))
+                                   (after ag msgs schemas #f)))))
+                           ran-hooks)
+                         (raise exn)))
+             (for-each
+               (lambda (h)
+                 (let ((before (car h)))
+                   (when (procedure? before) (before ag msgs schemas))
+                   (set! ran-hooks (cons h ran-hooks))))
+               (agent-llm-hooks ag))
+             (let ((resp (openai-chat-completion (agent-config ag) msgs schemas)))
+               (for-each
+                 (lambda (h)
+                   (let ((after (cdr h)))
+                     (when (procedure? after) (after ag msgs schemas resp))))
+                 (reverse ran-hooks))
+               resp))))))
 
     (define (run-before-turn-hooks! ag)
       (for-each
@@ -425,7 +436,21 @@
         (lambda (prompt)
           (task-join (agent-spawn-subagent ag prompt)))))
 
+    (define (record-cancelled-tool-calls! ag tcs)
+      (let ((cancel-json (json->string (list (cons 'cancelled #t)
+                                             (cons 'error "cancelled")))))
+        (for-each
+          (lambda (tc)
+            (agent-add-message! ag
+              (make-tool-message (openai-tool-call-id tc)
+                                 (openai-tool-call-name tc)
+                                 cancel-json)))
+          tcs)))
+
     (define (invoke-tool-safely ag call-id t args ctx)
+      ;; Check cancellation at the invocation boundary outside the handler guard
+      ;; so cancelled HITL approvals and queued concurrent tools never execute.
+      (check-cancelled! ag)
       (let ((name (tool-name t)))
         (run-before-tool-hooks! ag call-id name args)
         (call-with-values
@@ -458,7 +483,7 @@
                  #t
                  (loop (cdr xs))))))))
 
-    (define (execute-single-tool-with-hitl ag tc ctx)
+    (define (execute-single-tool-with-hitl ag tc ctx remaining-tcs)
       (let* ((cid (openai-tool-call-id tc))
              (name (openai-tool-call-name tc))
              (args (openai-tool-call-arguments tc))
@@ -474,10 +499,16 @@
                    (shift k
                      (make-agent-interrupt
                        cid name args
-                       (lambda (dec) (reset (k dec)))))))
+                       (lambda (dec)
+                         (when (and (eq? dec 'approve) (agent-cancelled? ag))
+                           (record-cancelled-tool-calls! ag remaining-tcs)
+                           (check-cancelled! ag))
+                         (reset (k dec)))))))
              (cond
                ((eq? decision 'approve)
-                (make-tool-message cid name (invoke-tool-safely ag cid t args ctx)))
+                (if (agent-cancelled? ag)
+                    'cancelled
+                    (make-tool-message cid name (invoke-tool-safely ag cid t args ctx))))
                ((eq? decision 'deny)
                 (let ((denied-json (json->string (list (cons 'denied #t)
                                                        (cons 'reason "denied by operator")))))
@@ -500,12 +531,20 @@
         (if (or (<= (length tool-calls) 1)
                 (any-requires-approval? ag tool-calls))
             ;; Sequential in the agent's own continuation so shift/reset works.
-            (for-each
-              (lambda (tc)
-                (check-cancelled! ag)
-                (let ((msg (execute-single-tool-with-hitl ag tc ctx)))
-                  (agent-add-message! ag msg)))
-              tool-calls)
+            (let loop ((rest tool-calls))
+              (unless (null? rest)
+                (if (agent-cancelled? ag)
+                    (begin
+                      (record-cancelled-tool-calls! ag rest)
+                      (check-cancelled! ag))
+                    (let ((msg (execute-single-tool-with-hitl ag (car rest) ctx rest)))
+                      (if (eq? msg 'cancelled)
+                          (begin
+                            (record-cancelled-tool-calls! ag rest)
+                            (check-cancelled! ag))
+                          (begin
+                            (agent-add-message! ag msg)
+                            (loop (cdr rest))))))))
             ;; Multiple non-HITL tool calls run concurrently on virtual threads.
             (let* ((thunks
                      (map (lambda (tc)
@@ -529,10 +568,14 @@
               (for-each
                 (lambda (tc res-entry)
                   (let* ((outcome (cdr res-entry))
-                         (body (if (eq? (car outcome) 'ok)
-                                   (cdr outcome)
-                                   (json->string
-                                     (list (cons 'error (format-exception (cdr outcome))))))))
+                         (body (cond
+                                 ((eq? (car outcome) 'ok) (cdr outcome))
+                                 ((agent-cancelled-error? (cdr outcome))
+                                  (json->string (list (cons 'cancelled #t)
+                                                      (cons 'error "cancelled"))))
+                                 (else
+                                  (json->string
+                                    (list (cons 'error (format-exception (cdr outcome)))))))))
                     (agent-add-message! ag
                       (make-tool-message (openai-tool-call-id tc)
                                          (openai-tool-call-name tc)
@@ -558,7 +601,10 @@
         (agent-step-count-set! ag (+ (agent-step-count ag) 1))
         (run-after-turn-hooks! ag resp)
         (agent-add-message! ag (make-assistant-message content tcs))
-        (check-cancelled! ag)
+        (when (agent-cancelled? ag)
+          (unless (null? tcs)
+            (record-cancelled-tool-calls! ag tcs))
+          (check-cancelled! ag))
         (if (null? tcs)
             (values 'done (or content ""))
             (begin
