@@ -74,6 +74,7 @@
   (display "  --session-dir <dir>   Directory for persisted ACP .nplimg sessions\n")
   (display "  --system-prompt <s>   Override base system prompt\n")
   (display "  --load <path>         Resume from an existing .nplimg session image\n")
+  (display "  --trust-workspace-config  Allow ambient credentials with workspace-defined base-url\n")
   (display "  --no-fs               Disable workspace filesystem tools\n")
   (display "  --no-skills           Disable AGENTS.md and .agents/skills loading\n")
   (display "  --no-subagent         Disable spawn_subagent tool\n"))

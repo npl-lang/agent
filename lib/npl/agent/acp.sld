@@ -1,7 +1,8 @@
 ;; (npl agent acp) — Agent Client Protocol (ACP v1) JSON-RPC 2.0 server.
 ;;
 ;; Implements the editor-to-agent boundary defined at https://agentclientprotocol.com:
-;;   - Transport : newline-delimited JSON-RPC 2.0 over stdio (or injectable ports)
+;;   - Transport : newline-delimited JSON-RPC 2.0 over stdio (or injectable ports),
+;;                 with mutex-serialized framing and stdout isolation
 ;;   - Methods   : initialize, authenticate, session/new, session/load,
 ;;                 session/prompt, session/cancel
 ;;   - Updates   : session/update notifications for agent_message_chunk,
@@ -18,6 +19,7 @@
           (scheme case-lambda)
           (scheme write)
           (npl atomic)
+          (only (npl thread) make-mutex mutex-lock! mutex-unlock!)
           (npl fs)
           (npl json)
           (npl agent openai)
@@ -39,14 +41,18 @@
       (cancelled? acp-session-cancelled? acp-session-cancelled-set!))
 
     (define-record-type <acp-server>
-      (%make-acp-server app-cfg out-port initialized? sessions seq tool-seq)
+      (%make-acp-server app-cfg out-port out-lock state-lock
+                        initialized? sessions seq prompt-sched active-tasks)
       acp-server?
       (app-cfg acp-server-app-cfg)
       (out-port acp-server-out-port acp-server-out-port-set!)
+      (out-lock acp-server-out-lock)
+      (state-lock acp-server-state-lock)
       (initialized? acp-server-initialized? acp-server-initialized-set!)
       (sessions acp-server-sessions acp-server-sessions-set!)
       (seq acp-server-seq)
-      (tool-seq acp-server-tool-seq))
+      (prompt-sched acp-server-prompt-sched)
+      (active-tasks acp-server-active-tasks acp-server-active-tasks-set!))
 
     (define make-acp-server
       (case-lambda
@@ -54,10 +60,21 @@
         ((app-cfg out-port)
          (unless (agent-app-config? app-cfg)
            (error "make-acp-server: expected an agent-app-config" app-cfg))
-         (%make-acp-server app-cfg out-port #f '()
-                           (make-atomic-box 0) (make-atomic-box 0)))))
+         (%make-acp-server app-cfg out-port
+                           (make-mutex "acp-out")
+                           (make-mutex "acp-state")
+                           #f '()
+                           (make-atomic-box 0)
+                           (make-agent-scheduler 16)
+                           '()))))
 
     ;; ---- Helpers ----
+
+    (define (with-mutex mtx thunk)
+      (dynamic-wind
+        (lambda () (mutex-lock! mtx))
+        thunk
+        (lambda () (mutex-unlock! mtx))))
 
     (define (next-id! box prefix)
       (let loop ()
@@ -82,11 +99,16 @@
                       len)))
         (substring s 0 end)))
 
+    ;; Serialize the entire write-string + newline + flush sequence so
+    ;; concurrent virtual threads never interleave partial JSON lines.
     (define (send-json! srv payload)
-      (let ((out (acp-server-out-port srv)))
-        (write-string (json->string payload) out)
-        (newline out)
-        (flush-output-port out)))
+      (let ((encoded (json->string payload)))
+        (with-mutex (acp-server-out-lock srv)
+          (lambda ()
+            (let ((out (acp-server-out-port srv)))
+              (write-string encoded out)
+              (newline out)
+              (flush-output-port out))))))
 
     (define (send-result! srv id result)
       (send-json! srv
@@ -122,23 +144,41 @@
          "execute")
         (else "other")))
 
-    (define (find-session srv sid)
+    (define (find-session-unlocked srv sid)
       (let ((p (assoc sid (acp-server-sessions srv))))
         (and p (cdr p))))
 
+    (define (find-session srv sid)
+      (with-mutex (acp-server-state-lock srv)
+        (lambda () (find-session-unlocked srv sid))))
+
     (define (register-session! srv sess)
-      (let* ((sid (acp-session-id sess))
-             (prev (let loop ((xs (acp-server-sessions srv)) (acc '()))
-                     (cond
-                       ((null? xs) (reverse acc))
-                       ((string=? (caar xs) sid) (loop (cdr xs) acc))
-                       (else (loop (cdr xs) (cons (car xs) acc)))))))
-        (acp-server-sessions-set! srv (cons (cons sid sess) prev))
-        sess))
+      (with-mutex (acp-server-state-lock srv)
+        (lambda ()
+          (let* ((sid (acp-session-id sess))
+                 (prev (let loop ((xs (acp-server-sessions srv)) (acc '()))
+                         (cond
+                           ((null? xs) (reverse acc))
+                           ((string=? (caar xs) sid) (loop (cdr xs) acc))
+                           (else (loop (cdr xs) (cons (car xs) acc)))))))
+            (acp-server-sessions-set! srv (cons (cons sid sess) prev))
+            sess))))
 
     (define (session-image-path srv sid)
       (let ((dir (app-config-session-dir (acp-server-app-cfg srv))))
         (path-join dir (string-append sid ".nplimg"))))
+
+    ;; Allocate a session ID that collides with neither in-memory sessions
+    ;; nor persisted .nplimg session files on disk.
+    (define (allocate-session-id! srv)
+      (with-mutex (acp-server-state-lock srv)
+        (lambda ()
+          (let loop ()
+            (let ((cand (next-id! (acp-server-seq srv) "sess_")))
+              (if (or (find-session-unlocked srv cand)
+                      (fs-file? (session-image-path srv cand)))
+                  (loop)
+                  cand))))))
 
     (define (persist-session! srv sess)
       (let ((dir (app-config-session-dir (acp-server-app-cfg srv))))
@@ -148,44 +188,61 @@
                             (session-image-path srv (acp-session-id sess)))
           #t)))
 
+    (define (track-active-task! srv task)
+      (with-mutex (acp-server-state-lock srv)
+        (lambda ()
+          (acp-server-active-tasks-set! srv
+            (cons task (acp-server-active-tasks srv))))))
+
+    (define (drain-active-tasks! srv)
+      (let ((tasks (with-mutex (acp-server-state-lock srv)
+                     (lambda ()
+                       (let ((ts (acp-server-active-tasks srv)))
+                         (acp-server-active-tasks-set! srv '())
+                         ts)))))
+        (for-each
+          (lambda (t)
+            (guard (exn (else #f))
+              (task-join t)))
+          (reverse tasks))))
+
     ;; Attach ACP live tool-call & usage notification hooks to an agent.
+    ;; Tool call IDs are scoped per `(agent-id, call-id)` so parallel tool calls
+    ;; and nested subagent tool calls never overwrite each other.
     (define (attach-acp-bridge! srv sid ag budget)
-      (let ((active-call-id (vector #f)))
-        (agent-use! ag
-          (make-agent-extension
-            "acp-bridge"
-            #f #f #f
-            #f
-            (lambda (_ag _resp) ; after-turn -> usage_update
-              (let ((sum (budget-summary budget)))
-                (send-session-update! srv sid
-                  (list (cons 'sessionUpdate "usage_update")
-                        (cons 'used (cdr (assq 'total-tokens sum)))
-                        (cons 'size (or (cdr (assq 'max-total-tokens sum)) 128000))))))
-            (lambda (_ag name args) ; before-tool -> tool_call
-              (let ((tcid (next-id! (acp-server-tool-seq srv) "tc_")))
-                (vector-set! active-call-id 0 tcid)
-                (send-session-update! srv sid
-                  (list (cons 'sessionUpdate "tool_call")
-                        (cons 'toolCallId tcid)
-                        (cons 'title (string-append "Running " name))
-                        (cons 'name name)
-                        (cons 'kind (tool-kind-for-name name))
-                        (cons 'status "in_progress")
-                        (cons 'rawInput (or args '()))))))
-            (lambda (_ag name _args result) ; after-tool -> tool_call_update
-              (let ((tcid (or (vector-ref active-call-id 0)
-                              (next-id! (acp-server-tool-seq srv) "tc_"))))
-                (send-session-update! srv sid
-                  (list (cons 'sessionUpdate "tool_call_update")
-                        (cons 'toolCallId tcid)
-                        (cons 'status "completed")
-                        (cons 'content
-                              (vector
-                                (list (cons 'type "content")
-                                      (cons 'content
-                                            (list (cons 'type "text")
-                                                  (cons 'text (if (string? result) result "")))))))))))))))
+      (agent-use! ag
+        (make-agent-extension
+          "acp-bridge"
+          #f #f #f
+          #f
+          (lambda (_ag _resp) ; after-turn -> usage_update
+            (let ((sum (budget-summary budget)))
+              (send-session-update! srv sid
+                (list (cons 'sessionUpdate "usage_update")
+                      (cons 'used (cdr (assq 'total-tokens sum)))
+                      (cons 'size (or (cdr (assq 'max-total-tokens sum)) 128000))))))
+          (lambda (cur-ag call-id name args) ; before-tool -> tool_call
+            (let ((tcid (string-append (agent-id cur-ag) ":" (or call-id name))))
+              (send-session-update! srv sid
+                (list (cons 'sessionUpdate "tool_call")
+                      (cons 'toolCallId tcid)
+                      (cons 'title (string-append "Running " name))
+                      (cons 'name name)
+                      (cons 'kind (tool-kind-for-name name))
+                      (cons 'status "in_progress")
+                      (cons 'rawInput (or args '()))))))
+          (lambda (cur-ag call-id name _args result ok?) ; after-tool -> tool_call_update
+            (let ((tcid (string-append (agent-id cur-ag) ":" (or call-id name))))
+              (send-session-update! srv sid
+                (list (cons 'sessionUpdate "tool_call_update")
+                      (cons 'toolCallId tcid)
+                      (cons 'status (if ok? "completed" "failed"))
+                      (cons 'content
+                            (vector
+                              (list (cons 'type "content")
+                                    (cons 'content
+                                          (list (cons 'type "text")
+                                                (cons 'text (if (string? result) result ""))))))))))))))
 
     ;; ---- Prompt Content Extraction ----
 
@@ -243,7 +300,7 @@
       (let* ((cwd (or (jref params 'cwd #f)
                       (app-config-workspace (acp-server-app-cfg srv))))
              (cfg (app-config-with-workspace (acp-server-app-cfg srv) cwd))
-             (sid (next-id! (acp-server-seq srv) "sess_")))
+             (sid (allocate-session-id! srv)))
         (call-with-values
           (lambda () (build-configured-agent cfg))
           (lambda (ag budget)
@@ -284,79 +341,101 @@
                 (replay-session-history! srv sid (acp-session-agent sess))
                 (send-result! srv id '())))
           ((fs-file? (session-image-path srv sid))
-           (let* ((cfg (app-config-with-workspace (acp-server-app-cfg srv) cwd))
-                  (budget (make-agent-budget (app-config-budget-max-tokens cfg)
-                                             #f
-                                             (app-config-budget-max-steps cfg)))
-                  (tools (if (app-config-enable-fs? cfg)
-                             (make-standard-tool-registry cwd)
-                             (make-standard-tool-registry)))
-                  (_ (when (app-config-enable-subagent? cfg)
-                       (tool-registry-register! tools (make-subagent-tool))))
-                  (ag (agent-load-image (session-image-path srv sid)
-                                        (app-config-api-key cfg)
-                                        tools
-                                        (make-agent-scheduler (app-config-concurrency cfg))
-                                        (app-config-base-url cfg))))
-             (attach-configured-capabilities! ag cfg budget)
-             (attach-acp-bridge! srv sid ag budget)
-             (register-session! srv (%make-acp-session sid ag budget cwd #f))
-             (replay-session-history! srv sid ag)
-             (send-result! srv id '())))
+           (guard (exn (else
+                         (send-error! srv id -32603
+                           (string-append "Failed to load session image: "
+                                          (if (error-object? exn)
+                                              (error-object-message exn)
+                                              "invalid session image")))))
+             (let* ((cfg (app-config-with-workspace (acp-server-app-cfg srv) cwd))
+                    (budget (make-agent-budget (app-config-budget-max-tokens cfg)
+                                               #f
+                                               (app-config-budget-max-steps cfg)))
+                    (tools (if (app-config-enable-fs? cfg)
+                               (make-standard-tool-registry cwd)
+                               (make-standard-tool-registry)))
+                    (_ (when (app-config-enable-subagent? cfg)
+                         (tool-registry-register! tools (make-subagent-tool))))
+                    (ag (agent-load-image (session-image-path srv sid)
+                                          (app-config-api-key cfg)
+                                          tools
+                                          (make-agent-scheduler (app-config-concurrency cfg))
+                                          (app-config-base-url cfg))))
+               (attach-configured-capabilities! ag cfg budget)
+               (attach-acp-bridge! srv sid ag budget)
+               (register-session! srv (%make-acp-session sid ag budget cwd #f))
+               (replay-session-history! srv sid ag)
+               (send-result! srv id '()))))
           (else
            (send-error! srv id -32002 (string-append "Unknown session: " sid))))))
 
-    (define (handle-session-prompt! srv id params)
+    (define (execute-session-prompt! srv id sess prompt-text)
+      (let ((sid (acp-session-id sess))
+            (ag (acp-session-agent sess)))
+        (acp-session-cancelled-set! sess #f)
+        (agent-reset-cancel! ag)
+        (guard (exn
+                 ((agent-cancelled-error? exn)
+                  (persist-session! srv sess)
+                  (send-result! srv id (list (cons 'stopReason "cancelled"))))
+                 ((budget-exceeded-error? exn)
+                  (send-session-update! srv sid
+                    (list (cons 'sessionUpdate "agent_message_chunk")
+                          (cons 'content
+                                (list (cons 'type "text")
+                                      (cons 'text (string-append "Budget exceeded: "
+                                                                 (budget-exceeded-reason exn)))))))
+                  (send-result! srv id (list (cons 'stopReason "max_tokens"))))
+                 (else
+                  (send-error! srv id -32603
+                    (if (error-object? exn)
+                        (error-object-message exn)
+                        (if (openai-error? exn)
+                            (openai-error-message exn)
+                            "internal agent error")))))
+          (let ((outcome (agent-run! ag prompt-text)))
+            (if (or (acp-session-cancelled? sess) (agent-cancelled? ag))
+                (begin
+                  (persist-session! srv sess)
+                  (send-result! srv id (list (cons 'stopReason "cancelled"))))
+                (let ((reply (cond
+                               ((agent-interrupt? outcome)
+                                (string-append "Tool approval required for: "
+                                               (agent-interrupt-tool-name outcome)))
+                               ((string? outcome) outcome)
+                               (else ""))))
+                  (send-session-update! srv sid
+                    (list (cons 'sessionUpdate "agent_message_chunk")
+                          (cons 'content (list (cons 'type "text")
+                                               (cons 'text reply)))))
+                  (persist-session! srv sess)
+                  (send-result! srv id
+                    (list (cons 'stopReason "end_turn")))))))))
+
+    (define (handle-session-prompt! srv id params async?)
       (let* ((sid (jref params 'sessionId #f))
              (sess (and (string? sid) (find-session srv sid))))
         (if (not sess)
             (send-error! srv id -32002 (string-append "Unknown session: " (or sid "")))
-            (let ((prompt-text (extract-prompt-text (jref params 'prompt '#())))
-                  (ag (acp-session-agent sess)))
-              (acp-session-cancelled-set! sess #f)
-              (guard (exn
-                       ((budget-exceeded-error? exn)
-                        (send-session-update! srv sid
-                          (list (cons 'sessionUpdate "agent_message_chunk")
-                                (cons 'content
-                                      (list (cons 'type "text")
-                                            (cons 'text (string-append "Budget exceeded: "
-                                                                       (budget-exceeded-reason exn)))))))
-                        (send-result! srv id (list (cons 'stopReason "max_tokens"))))
-                       (else
-                        (send-error! srv id -32603
-                          (if (error-object? exn)
-                              (error-object-message exn)
-                              (if (openai-error? exn)
-                                  (openai-error-message exn)
-                                  "internal agent error")))))
-                (let ((outcome (agent-run! ag prompt-text)))
-                  (let ((reply (cond
-                                 ((agent-interrupt? outcome)
-                                  (string-append "Tool approval required for: "
-                                                 (agent-interrupt-tool-name outcome)))
-                                 ((string? outcome) outcome)
-                                 (else ""))))
-                    (send-session-update! srv sid
-                      (list (cons 'sessionUpdate "agent_message_chunk")
-                            (cons 'content (list (cons 'type "text")
-                                                 (cons 'text reply)))))
-                    (persist-session! srv sess)
-                    (send-result! srv id
-                      (list (cons 'stopReason
-                                  (if (acp-session-cancelled? sess)
-                                      "cancelled"
-                                      "end_turn")))))))))))
+            (let ((prompt-text (extract-prompt-text (jref params 'prompt '#()))))
+              (if async?
+                  (let ((task (scheduler-spawn (acp-server-prompt-sched srv)
+                                (string-append "acp-prompt:" sid)
+                                (lambda ()
+                                  (execute-session-prompt! srv id sess prompt-text)))))
+                    (track-active-task! srv task))
+                  (execute-session-prompt! srv id sess prompt-text))))))
 
     (define (handle-session-cancel! srv params)
       (let* ((sid (jref params 'sessionId #f))
              (sess (and (string? sid) (find-session srv sid))))
         (when sess
-          (acp-session-cancelled-set! sess #t))))
+          (acp-session-cancelled-set! sess #t)
+          (agent-cancel! (acp-session-agent sess)))))
 
     ;; ---- Dispatch & Transport Loop ----
 
-    (define (acp-handle-line! srv raw-line)
+    (define (dispatch-line! srv raw-line async-prompt?)
       (let ((line (trim-line raw-line)))
         (unless (= (string-length line) 0)
           (let ((msg (guard (exn (else #f)) (string->json line))))
@@ -382,7 +461,7 @@
                     ((string=? method "session/load")
                      (handle-session-load! srv id params))
                     ((string=? method "session/prompt")
-                     (handle-session-prompt! srv id params))
+                     (handle-session-prompt! srv id params async-prompt?))
                     ((string=? method "session/cancel")
                      (handle-session-cancel! srv params))
                     (else
@@ -390,14 +469,28 @@
                        (send-error! srv id -32601
                          (string-append "Method not found: " method)))))))))))
 
+    (define (acp-handle-line! srv raw-line)
+      (dispatch-line! srv raw-line #f))
+
+    ;; Keeps the reader loop active while session/prompt executes on a virtual
+    ;; thread so incoming session/cancel notifications interrupt running prompts.
     (define (acp-serve-ports! srv in-port out-port)
       (acp-server-out-port-set! srv out-port)
-      (let loop ()
-        (let ((line (read-line in-port)))
-          (unless (eof-object? line)
-            (acp-handle-line! srv line)
-            (loop)))))
+      (dynamic-wind
+        (lambda () (values))
+        (lambda ()
+          (let loop ()
+            (let ((line (read-line in-port)))
+              (unless (eof-object? line)
+                (dispatch-line! srv line #t)
+                (loop)))))
+        (lambda ()
+          (drain-active-tasks! srv))))
 
+    ;; Preserve protocol stdout explicitly and redirect ambient current-output-port
+    ;; to stderr so stray output from tools/extensions never corrupts JSON-RPC framing.
     (define (acp-serve-stdio! app-cfg)
-      (let ((srv (make-acp-server app-cfg (current-output-port))))
-        (acp-serve-ports! srv (current-input-port) (current-output-port))))))
+      (let ((proto-out (current-output-port)))
+        (parameterize ((current-output-port (current-error-port)))
+          (let ((srv (make-acp-server app-cfg proto-out)))
+            (acp-serve-ports! srv (current-input-port) proto-out)))))))
