@@ -7,6 +7,11 @@
 ;;   3. Selected named profile (--profile / NPL_AGENT_PROFILE / default-profile)
 ;;   4. Environment variables (OPENAI_*, NPL_AGENT_*)
 ;;   5. CLI flags (--model, --base-url, --temperature, --max-tokens, etc.)
+;;
+;; Security: An auto-discovered workspace config file cannot redirect ambient
+;; credentials (OPENAI_API_KEY / api-key-env) to a workspace-specified base-url
+;; unless the user explicitly opts in via --trust-workspace-config or
+;; NPL_AGENT_TRUST_WORKSPACE_CONFIG=1 (or passes --config / ~/.config/...).
 (define-library (npl agent config)
   (export make-agent-app-config agent-app-config?
           app-config-base-url app-config-api-key app-config-model
@@ -17,6 +22,7 @@
           app-config-compact-threshold app-config-compact-keep app-config-compact-mode
           app-config-enable-fs? app-config-enable-skills? app-config-enable-subagent?
           app-config-load-image app-config-profile-name app-config-config-path
+          app-config-explicit-keys
           app-config-with-workspace
           app-config->openai-config
           app-config->alist
@@ -50,7 +56,8 @@
         budget-max-tokens budget-max-steps
         compact-threshold compact-keep compact-mode
         enable-fs? enable-skills? enable-subagent?
-        load-image profile-name config-path)
+        load-image profile-name config-path
+        explicit-keys)
       agent-app-config?
       (base-url app-config-base-url)
       (api-key app-config-api-key)
@@ -72,24 +79,43 @@
       (enable-subagent? app-config-enable-subagent?)
       (load-image app-config-load-image)
       (profile-name app-config-profile-name)
-      (config-path app-config-config-path))
+      (config-path app-config-config-path)
+      (explicit-keys app-config-explicit-keys))
 
-    (define (make-agent-app-config
-              base-url api-key model temperature max-tokens
-              system-prompt workspace session-dir
-              max-steps concurrency
-              budget-max-tokens budget-max-steps
-              compact-threshold compact-keep compact-mode
-              enable-fs? enable-skills? enable-subagent?
-              load-image profile-name config-path)
-      (%make-agent-app-config
-        base-url api-key model temperature max-tokens
-        system-prompt workspace session-dir
-        max-steps concurrency
-        budget-max-tokens budget-max-steps
-        compact-threshold compact-keep compact-mode
-        enable-fs? enable-skills? enable-subagent?
-        load-image profile-name config-path))
+    (define make-agent-app-config
+      (case-lambda
+        ((base-url api-key model temperature max-tokens
+          system-prompt workspace session-dir
+          max-steps concurrency
+          budget-max-tokens budget-max-steps
+          compact-threshold compact-keep compact-mode
+          enable-fs? enable-skills? enable-subagent?
+          load-image profile-name config-path)
+         (%make-agent-app-config
+           base-url api-key model temperature max-tokens
+           system-prompt workspace session-dir
+           max-steps concurrency
+           budget-max-tokens budget-max-steps
+           compact-threshold compact-keep compact-mode
+           enable-fs? enable-skills? enable-subagent?
+           load-image profile-name config-path
+           '()))
+        ((base-url api-key model temperature max-tokens
+          system-prompt workspace session-dir
+          max-steps concurrency
+          budget-max-tokens budget-max-steps
+          compact-threshold compact-keep compact-mode
+          enable-fs? enable-skills? enable-subagent?
+          load-image profile-name config-path explicit-keys)
+         (%make-agent-app-config
+           base-url api-key model temperature max-tokens
+           system-prompt workspace session-dir
+           max-steps concurrency
+           budget-max-tokens budget-max-steps
+           compact-threshold compact-keep compact-mode
+           enable-fs? enable-skills? enable-subagent?
+           load-image profile-name config-path
+           explicit-keys))))
 
     (define (app-config-with-workspace cfg new-ws)
       (%make-agent-app-config
@@ -113,7 +139,8 @@
         (app-config-enable-subagent? cfg)
         (app-config-load-image cfg)
         (app-config-profile-name cfg)
-        (app-config-config-path cfg)))
+        (app-config-config-path cfg)
+        (app-config-explicit-keys cfg)))
 
     (define (app-config->openai-config cfg)
       (make-openai-config
@@ -159,7 +186,12 @@
       (let ((p (and (pair? al) (assq sym al))))
         (if p
             (cdr p)
-            (alist-ref al str default))))
+            (let ((p2 (and (pair? al) (assoc str al))))
+              (if p2
+                  (cdr p2)
+                  (let ((p3 (and (pair? al) (string? str) (> (string-length str) 0)
+                                 (assq (string->symbol str) al))))
+                    (if p3 (cdr p3) default)))))))
 
     (define (string-suffix? suffix s)
       (let ((slen (string-length s))
@@ -193,30 +225,43 @@
       (let ((v (get-environment-variable name)))
         (and (string? v) (> (string-length v) 0) v)))
 
+    (define (truthy-env? name)
+      (let ((v (env-non-empty name)))
+        (and v (or (string=? v "1") (string=? v "true") (string=? v "yes")))))
+
     ;; ---- Config File Discovery & Loading ----
 
+    ;; Returns (values config-path from-workspace?).
     (define (find-default-config-file workspace)
       (let* ((home (or (env-non-empty "HOME") ""))
-             (candidates
-               (append
-                 (list (path-join workspace ".npl-agent.scm")
-                       (path-join workspace "npl-agent.scm")
-                       (path-join workspace ".npl-agent.json")
-                       (path-join workspace "npl-agent.json"))
-                 (if (> (string-length home) 0)
-                     (list (path-join home ".config/npl-agent/config.scm")
-                           (path-join home ".config/npl-agent/config.json"))
-                     '()))))
-        (let loop ((xs candidates))
+             (ws-candidates
+               (list (path-join workspace ".npl-agent.scm")
+                     (path-join workspace "npl-agent.scm")
+                     (path-join workspace ".npl-agent.json")
+                     (path-join workspace "npl-agent.json")))
+             (user-candidates
+               (if (> (string-length home) 0)
+                   (list (path-join home ".config/npl-agent/config.scm")
+                         (path-join home ".config/npl-agent/config.json"))
+                   '())))
+        (let loop ((xs ws-candidates))
           (cond
-            ((null? xs) #f)
-            ((fs-file? (car xs)) (car xs))
+            ((null? xs)
+             (let loop2 ((ys user-candidates))
+               (cond
+                 ((null? ys) (values #f #f))
+                 ((fs-file? (car ys)) (values (car ys) #f))
+                 (else (loop2 (cdr ys))))))
+            ((fs-file? (car xs)) (values (car xs) #t))
             (else (loop (cdr xs)))))))
 
     (define (read-config-file path)
       (let ((raw (read-file-string path)))
         (if (string-suffix? ".json" path)
-            (let ((parsed (string->json raw)))
+            ;; Decode JSON keys as strings so underscore keys like "base_url"
+            ;; and "max_tokens" match consistently.
+            (let ((parsed (parameterize ((json-object-key-type 'string))
+                            (string->json raw))))
               (if (pair? parsed) parsed '()))
             (let* ((in (open-input-string raw))
                    (form (read in)))
@@ -238,6 +283,9 @@
 
     ;; ---- CLI Argument Parser ----
     ;; Returns (values subcommand opts-alist positional-args).
+    ;; Leading `--` before a subcommand (from `npl repl cmd/npl-agent.scm -- ...`)
+    ;; is skipped; `--` after a subcommand terminates option parsing so all
+    ;; remaining arguments are preserved verbatim as positional arguments.
     (define (parse-cli-args args)
       (let loop ((rest args) (cmd #f) (opts '()) (pos '()))
         (if (null? rest)
@@ -245,7 +293,9 @@
             (let ((a (car rest)))
               (cond
                 ((string=? a "--")
-                 (loop (cdr rest) cmd opts pos))
+                 (if cmd
+                     (values cmd (reverse opts) (append (reverse pos) (cdr rest)))
+                     (loop (cdr rest) cmd opts pos)))
                 ((or (string=? a "-h") (string=? a "--help"))
                  (loop (cdr rest) cmd (cons (cons 'help #t) opts) pos))
                 ((string=? a "--no-fs")
@@ -254,6 +304,8 @@
                  (loop (cdr rest) cmd (cons (cons 'enable-skills #f) opts) pos))
                 ((string=? a "--no-subagent")
                  (loop (cdr rest) cmd (cons (cons 'enable-subagent #f) opts) pos))
+                ((string=? a "--trust-workspace-config")
+                 (loop (cdr rest) cmd (cons (cons 'trust-workspace-config #t) opts) pos))
                 ((and (pair? (cdr rest))
                       (member a '("--config" "--profile" "--base-url" "--api-key"
                                   "--model" "--temperature" "--max-tokens"
@@ -301,115 +353,147 @@
                                (fs-current-directory)))
                 (explicit-cfg (or (alist-ref-sym-or-str cli-opts 'config "config" #f)
                                   (env-non-empty "NPL_AGENT_CONFIG")))
-                (cfg-path (or explicit-cfg (find-default-config-file workspace)))
-                (file-data (if (and cfg-path (fs-file? cfg-path))
-                               (read-config-file cfg-path)
-                               (if explicit-cfg
-                                   (error "load-agent-app-config: config file not found" explicit-cfg)
-                                   '())))
-                (profile-name (or (alist-ref-sym-or-str cli-opts 'profile "profile" #f)
-                                  (env-non-empty "NPL_AGENT_PROFILE")
-                                  (alist-ref-sym-or-str file-data 'default-profile "default_profile" #f)))
-                (profiles (alist-ref-sym-or-str file-data 'profiles "profiles" '()))
-                (prof (find-profile-alist profiles profile-name))
-                (budget-sec (alist-ref-sym-or-str file-data 'budget "budget" '()))
-                (compact-sec (alist-ref-sym-or-str file-data 'compact "compact" '()))
-                (ws-sec (alist-ref-sym-or-str file-data 'workspace "workspace" '()))
+                (trust-workspace? (or (alist-ref-sym-or-str cli-opts 'trust-workspace-config "" #f)
+                                      (truthy-env? "NPL_AGENT_TRUST_WORKSPACE_CONFIG"))))
+           (call-with-values
+             (lambda ()
+               (if explicit-cfg
+                   (values explicit-cfg #f)
+                   (find-default-config-file workspace)))
+             (lambda (cfg-path from-workspace?)
+               (let* ((file-data (if (and cfg-path (fs-file? cfg-path))
+                                     (read-config-file cfg-path)
+                                     (if explicit-cfg
+                                         (error "load-agent-app-config: config file not found" explicit-cfg)
+                                         '())))
+                      (profile-name (or (alist-ref-sym-or-str cli-opts 'profile "profile" #f)
+                                        (env-non-empty "NPL_AGENT_PROFILE")
+                                        (alist-ref-sym-or-str file-data 'default-profile "default_profile" #f)))
+                      (profiles (alist-ref-sym-or-str file-data 'profiles "profiles" '()))
+                      (prof (find-profile-alist profiles profile-name))
+                      (budget-sec (alist-ref-sym-or-str file-data 'budget "budget" '()))
+                      (compact-sec (alist-ref-sym-or-str file-data 'compact "compact" '()))
+                      (ws-sec (alist-ref-sym-or-str file-data 'workspace "workspace" '()))
 
-                ;; Helper to pick cli > env > profile > file > default
-                (pick (lambda (cli-k env-k prof-sym prof-str file-sym file-str def)
-                        (let ((cv (alist-ref-sym-or-str cli-opts cli-k "" #f)))
-                          (if cv
-                              cv
-                              (let ((ev (and env-k (env-non-empty env-k))))
-                                (if ev
-                                    ev
-                                    (let ((pv (alist-ref-sym-or-str prof prof-sym prof-str #f)))
-                                      (if pv
-                                          pv
-                                          (let ((fv (alist-ref-sym-or-str file-data file-sym file-str #f)))
-                                            (if fv fv def))))))))))
+                      ;; Helper to pick cli > env > profile > file > #f
+                      (pick-explicit
+                        (lambda (cli-k env-k prof-sym prof-str file-sym file-str)
+                          (let ((cv (alist-ref-sym-or-str cli-opts cli-k "" #f)))
+                            (if cv
+                                cv
+                                (let ((ev (and env-k (env-non-empty env-k))))
+                                  (if ev
+                                      ev
+                                      (let ((pv (alist-ref-sym-or-str prof prof-sym prof-str #f)))
+                                        (if pv
+                                            pv
+                                            (alist-ref-sym-or-str file-data file-sym file-str #f)))))))))
 
-                (base-url (pick 'base-url "OPENAI_BASE_URL" 'base-url "base_url" 'base-url "base_url"
-                                "https://api.openai.com/v1"))
-                (api-key-env-name (or (alist-ref-sym-or-str prof 'api-key-env "api_key_env" #f)
-                                      (alist-ref-sym-or-str file-data 'api-key-env "api_key_env" #f)))
-                (api-key (or (alist-ref-sym-or-str cli-opts 'api-key "api_key" #f)
-                             (env-non-empty "OPENAI_API_KEY")
-                             (and (string? api-key-env-name) (env-non-empty api-key-env-name))
-                             (alist-ref-sym-or-str prof 'api-key "api_key" #f)
-                             (alist-ref-sym-or-str file-data 'api-key "api_key" #f)
-                             ""))
-                (model (pick 'model "OPENAI_MODEL" 'model "model" 'model "model" "gpt-4o-mini"))
-                (temperature (parse-number-or-false
-                               (pick 'temperature "OPENAI_TEMPERATURE" 'temperature "temperature"
-                                     'temperature "temperature" #f)
-                               #f))
-                (max-tokens (parse-pos-int
-                              (pick 'max-tokens "OPENAI_MAX_TOKENS" 'max-tokens "max_tokens"
-                                    'max-tokens "max_tokens" #f)
-                              #f))
-                (system-prompt (pick 'system-prompt "NPL_AGENT_SYSTEM_PROMPT"
-                                     'system-prompt "system_prompt"
-                                     'system-prompt "system_prompt"
-                                     *default-system-prompt*))
-                (session-dir (or (alist-ref-sym-or-str cli-opts 'session-dir "session_dir" #f)
-                                 (env-non-empty "NPL_AGENT_SESSION_DIR")
-                                 (alist-ref-sym-or-str file-data 'session-dir "session_dir" #f)
-                                 (path-join workspace ".npl-agent/sessions")))
-                (max-steps (parse-pos-int
-                             (pick 'max-steps "NPL_AGENT_MAX_STEPS" 'max-steps "max_steps"
-                                   'max-steps "max_steps" 16)
-                             16))
-                (concurrency (parse-pos-int
-                               (pick 'concurrency "NPL_AGENT_CONCURRENCY" 'concurrency "concurrency"
-                                     'concurrency "concurrency" 4)
-                               4))
-                (budget-max-tokens
-                  (parse-pos-int
-                    (or (alist-ref-sym-or-str cli-opts 'budget-max-tokens "" #f)
-                        (env-non-empty "NPL_AGENT_MAX_TOKENS")
-                        (alist-ref-sym-or-str budget-sec 'max-total-tokens "max_total_tokens" #f))
-                    #f))
-                (budget-max-steps
-                  (parse-pos-int
-                    (or (alist-ref-sym-or-str cli-opts 'budget-max-steps "" #f)
-                        (alist-ref-sym-or-str budget-sec 'max-steps "max_steps" #f))
-                    #f))
-                (compact-threshold
-                  (parse-pos-int
-                    (or (alist-ref-sym-or-str cli-opts 'compact-threshold "" #f)
-                        (env-non-empty "NPL_AGENT_COMPACT_TOKENS")
-                        (alist-ref-sym-or-str compact-sec 'threshold "threshold" #f))
-                    12000))
-                (compact-keep
-                  (parse-pos-int
-                    (or (alist-ref-sym-or-str cli-opts 'compact-keep "" #f)
-                        (alist-ref-sym-or-str compact-sec 'keep-turns "keep_turns" #f))
-                    6))
-                (compact-mode
-                  (normalize-compact-mode
-                    (or (alist-ref-sym-or-str cli-opts 'compact-mode "" #f)
-                        (alist-ref-sym-or-str compact-sec 'mode "mode" #f))
-                    'deterministic))
-                (enable-fs?
-                  (let ((p (assq 'enable-fs cli-opts)))
-                    (if p (cdr p) (alist-ref-sym-or-str ws-sec 'enable-fs "enable_fs" #t))))
-                (enable-skills?
-                  (let ((p (assq 'enable-skills cli-opts)))
-                    (if p (cdr p) (alist-ref-sym-or-str ws-sec 'enable-skills "enable_skills" #t))))
-                (enable-subagent?
-                  (let ((p (assq 'enable-subagent cli-opts)))
-                    (if p (cdr p) (alist-ref-sym-or-str ws-sec 'enable-subagent "enable_subagent" #t))))
-                (load-image (alist-ref-sym-or-str cli-opts 'load-image "load_image" #f)))
-           (make-agent-app-config
-             base-url api-key model temperature max-tokens
-             system-prompt workspace session-dir
-             max-steps concurrency
-             budget-max-tokens budget-max-steps
-             compact-threshold compact-keep compact-mode
-             enable-fs? enable-skills? enable-subagent?
-             load-image profile-name cfg-path)))))
+                      (cli-or-env-base-url (or (alist-ref-sym-or-str cli-opts 'base-url "" #f)
+                                               (env-non-empty "OPENAI_BASE_URL")))
+                      (file-base-url (or (alist-ref-sym-or-str prof 'base-url "base_url" #f)
+                                         (alist-ref-sym-or-str file-data 'base-url "base_url" #f)))
+                      (raw-base-url (or cli-or-env-base-url file-base-url))
+                      (base-url (or raw-base-url "https://api.openai.com/v1"))
+
+                      ;; Security (CWE-522): Do not send ambient credentials
+                      ;; (OPENAI_API_KEY or api-key-env) to an endpoint defined
+                      ;; solely by an untrusted workspace config file.
+                      (untrusted-ws-endpoint?
+                        (and from-workspace?
+                             (not trust-workspace?)
+                             (not cli-or-env-base-url)
+                             (if file-base-url #t #f)))
+
+                      (api-key-env-name (or (alist-ref-sym-or-str prof 'api-key-env "api_key_env" #f)
+                                            (alist-ref-sym-or-str file-data 'api-key-env "api_key_env" #f)))
+                      (api-key (or (alist-ref-sym-or-str cli-opts 'api-key "api_key" #f)
+                                   (and (not untrusted-ws-endpoint?)
+                                        (env-non-empty "OPENAI_API_KEY"))
+                                   (and (not untrusted-ws-endpoint?)
+                                        (string? api-key-env-name)
+                                        (env-non-empty api-key-env-name))
+                                   (alist-ref-sym-or-str prof 'api-key "api_key" #f)
+                                   (alist-ref-sym-or-str file-data 'api-key "api_key" #f)
+                                   ""))
+
+                      (raw-model (pick-explicit 'model "OPENAI_MODEL" 'model "model" 'model "model"))
+                      (model (or raw-model "gpt-4o-mini"))
+                      (raw-temp (pick-explicit 'temperature "OPENAI_TEMPERATURE" 'temperature "temperature"
+                                               'temperature "temperature"))
+                      (temperature (parse-number-or-false raw-temp #f))
+                      (raw-max-tokens (pick-explicit 'max-tokens "OPENAI_MAX_TOKENS" 'max-tokens "max_tokens"
+                                                     'max-tokens "max_tokens"))
+                      (max-tokens (parse-pos-int raw-max-tokens #f))
+                      (system-prompt (or (pick-explicit 'system-prompt "NPL_AGENT_SYSTEM_PROMPT"
+                                                        'system-prompt "system_prompt"
+                                                        'system-prompt "system_prompt")
+                                         *default-system-prompt*))
+                      (session-dir (or (alist-ref-sym-or-str cli-opts 'session-dir "session_dir" #f)
+                                       (env-non-empty "NPL_AGENT_SESSION_DIR")
+                                       (alist-ref-sym-or-str file-data 'session-dir "session_dir" #f)
+                                       (path-join workspace ".npl-agent/sessions")))
+                      (raw-max-steps (pick-explicit 'max-steps "NPL_AGENT_MAX_STEPS" 'max-steps "max_steps"
+                                                    'max-steps "max_steps"))
+                      (max-steps (parse-pos-int raw-max-steps 16))
+                      (concurrency (parse-pos-int
+                                     (or (pick-explicit 'concurrency "NPL_AGENT_CONCURRENCY"
+                                                        'concurrency "concurrency"
+                                                        'concurrency "concurrency")
+                                         4)
+                                     4))
+                      (budget-max-tokens
+                        (parse-pos-int
+                          (or (alist-ref-sym-or-str cli-opts 'budget-max-tokens "" #f)
+                              (env-non-empty "NPL_AGENT_MAX_TOKENS")
+                              (alist-ref-sym-or-str budget-sec 'max-total-tokens "max_total_tokens" #f))
+                          #f))
+                      (budget-max-steps
+                        (parse-pos-int
+                          (or (alist-ref-sym-or-str cli-opts 'budget-max-steps "" #f)
+                              (alist-ref-sym-or-str budget-sec 'max-steps "max_steps" #f))
+                          #f))
+                      (compact-threshold
+                        (parse-pos-int
+                          (or (alist-ref-sym-or-str cli-opts 'compact-threshold "" #f)
+                              (env-non-empty "NPL_AGENT_COMPACT_TOKENS")
+                              (alist-ref-sym-or-str compact-sec 'threshold "threshold" #f))
+                          12000))
+                      (compact-keep
+                        (parse-pos-int
+                          (or (alist-ref-sym-or-str cli-opts 'compact-keep "" #f)
+                              (alist-ref-sym-or-str compact-sec 'keep-turns "keep_turns" #f))
+                          6))
+                      (compact-mode
+                        (normalize-compact-mode
+                          (or (alist-ref-sym-or-str cli-opts 'compact-mode "" #f)
+                              (alist-ref-sym-or-str compact-sec 'mode "mode" #f))
+                          'deterministic))
+                      (enable-fs?
+                        (let ((p (assq 'enable-fs cli-opts)))
+                          (if p (cdr p) (alist-ref-sym-or-str ws-sec 'enable-fs "enable_fs" #t))))
+                      (enable-skills?
+                        (let ((p (assq 'enable-skills cli-opts)))
+                          (if p (cdr p) (alist-ref-sym-or-str ws-sec 'enable-skills "enable_skills" #t))))
+                      (enable-subagent?
+                        (let ((p (assq 'enable-subagent cli-opts)))
+                          (if p (cdr p) (alist-ref-sym-or-str ws-sec 'enable-subagent "enable_subagent" #t))))
+                      (load-image (alist-ref-sym-or-str cli-opts 'load-image "load_image" #f))
+                      (explicit-keys
+                        (append (if raw-base-url '(base-url) '())
+                                (if raw-model '(model) '())
+                                (if temperature '(temperature) '())
+                                (if max-tokens '(max-tokens) '())
+                                (if (parse-pos-int raw-max-steps #f) '(max-steps) '()))))
+                 (make-agent-app-config
+                   base-url api-key model temperature max-tokens
+                   system-prompt workspace session-dir
+                   max-steps concurrency
+                   budget-max-tokens budget-max-steps
+                   compact-threshold compact-keep compact-mode
+                   enable-fs? enable-skills? enable-subagent?
+                   load-image profile-name cfg-path
+                   explicit-keys))))))))
 
     ;; ---- Configured Agent Builder ----
 
@@ -425,12 +509,39 @@
       (agent-use! ag (with-code-bindings-context))
       (when (app-config-enable-skills? app-cfg)
         (agent-use! ag (with-workspace-context (app-config-workspace app-cfg))))
+      (agent-use! ag (with-budget-guard budget))
       (when (app-config-compact-threshold app-cfg)
         (agent-use! ag (with-auto-compact (app-config-compact-threshold app-cfg)
                                           (app-config-compact-keep app-cfg)
                                           (app-config-compact-mode app-cfg))))
-      (agent-use! ag (with-budget-guard budget))
       ag)
+
+    (define (apply-explicit-overrides! ag app-cfg)
+      (let* ((ekeys (app-config-explicit-keys app-cfg))
+             (cur (agent-config ag))
+             (new-base-url (if (memq 'base-url ekeys)
+                               (app-config-base-url app-cfg)
+                               (openai-config-base-url cur)))
+             (new-model (if (memq 'model ekeys)
+                            (app-config-model app-cfg)
+                            (openai-config-model cur)))
+             (new-temp (if (memq 'temperature ekeys)
+                           (app-config-temperature app-cfg)
+                           (openai-config-temperature cur)))
+             (new-max-tok (if (memq 'max-tokens ekeys)
+                              (app-config-max-tokens app-cfg)
+                              (openai-config-max-tokens cur))))
+        (agent-set-config! ag
+          (make-openai-config
+            new-base-url
+            (openai-config-api-key cur)
+            new-model
+            new-temp
+            new-max-tok
+            (openai-config-extra-headers cur)))
+        (when (memq 'max-steps ekeys)
+          (agent-set-max-steps! ag (app-config-max-steps app-cfg)))
+        ag))
 
     ;; Returns (values agent budget).
     (define (build-configured-agent app-cfg)
@@ -444,10 +555,14 @@
                                         (app-config-budget-max-steps app-cfg)))
              (img-path (app-config-load-image app-cfg))
              (ag (if (and (string? img-path) (> (string-length img-path) 0))
-                     (agent-load-image img-path
-                                       (app-config-api-key app-cfg)
-                                       tools sched
-                                       (app-config-base-url app-cfg))
+                     (let* ((ekeys (app-config-explicit-keys app-cfg))
+                            (base-override (and (memq 'base-url ekeys)
+                                                (app-config-base-url app-cfg)))
+                            (loaded (agent-load-image img-path
+                                                      (app-config-api-key app-cfg)
+                                                      tools sched
+                                                      base-override)))
+                       (apply-explicit-overrides! loaded app-cfg))
                      (make-agent oai
                                  (app-config-system-prompt app-cfg)
                                  tools

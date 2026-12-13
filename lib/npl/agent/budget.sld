@@ -1,8 +1,9 @@
 ;; (npl agent budget) — Composable token, step, and cost budget accounting.
 ;;
 ;; Tracks exact OpenAI `usage` counters when returned by the provider, falling
-;; back to a fast character-based token estimator for local backends that omit
-;; usage fields. Exposes `with-budget-guard` for Pi-agent-style composition.
+;; back to a fast character-based token estimator over the complete outgoing
+;; request (system prompt, memory, extension context, tool schemas) and
+;; generated completion (text + tool-call payloads).
 (define-library (npl agent budget)
   (export make-agent-budget agent-budget?
           budget-max-total-tokens budget-max-prompt-tokens budget-max-steps
@@ -11,6 +12,7 @@
           budget-summary budget-record-usage! budget-check!
           budget-exceeded-error? budget-exceeded-reason budget-exceeded-summary
           estimate-text-tokens estimate-messages-tokens
+          estimate-request-tokens estimate-response-completion-tokens
           with-budget-guard)
   (import (scheme base)
           (scheme case-lambda)
@@ -94,7 +96,10 @@
       (let ((content (message-content msg))
             (tcs (message-tool-calls msg)))
         (+ 4
-           (if (string? content) (estimate-text-tokens content) 0)
+           (cond
+             ((string? content) (estimate-text-tokens content))
+             (content (datum-char-estimate content))
+             (else 0))
            (if tcs (datum-char-estimate tcs) 0))))
 
     (define (estimate-messages-tokens msgs)
@@ -102,6 +107,39 @@
         (if (null? xs)
             acc
             (loop (cdr xs) (+ acc (estimate-message-tokens (car xs)))))))
+
+    ;; Estimates total prompt tokens across the complete assembled request
+    ;; (system prompt, history, runtime context, and tool schemas).
+    (define estimate-request-tokens
+      (case-lambda
+        ((msgs) (estimate-request-tokens msgs '()))
+        ((msgs schemas)
+         (+ (estimate-messages-tokens msgs)
+            (if (pair? schemas) (datum-char-estimate schemas) 0)))))
+
+    ;; Estimates completion tokens from both assistant text and generated
+    ;; tool-call names + raw argument payloads when provider usage is absent.
+    (define (estimate-response-completion-tokens resp)
+      (if (not (openai-response? resp))
+          0
+          (let* ((content (openai-response-content resp))
+                 (text-toks (if (string? content) (estimate-text-tokens content) 0))
+                 (tcs (openai-response-tool-calls resp))
+                 (tc-toks
+                   (let loop ((xs (or tcs '())) (acc 0))
+                     (if (null? xs)
+                         acc
+                         (let* ((tc (car xs))
+                                (name (openai-tool-call-name tc))
+                                (raw-args (openai-tool-call-arguments-raw tc)))
+                           (loop (cdr xs)
+                                 (+ acc 8
+                                    (estimate-text-tokens name)
+                                    (if (string? raw-args)
+                                        (estimate-text-tokens raw-args)
+                                        (datum-char-estimate (openai-tool-call-arguments tc))))))))))
+            (let ((total (+ text-toks tc-toks)))
+              (if (> total 0) total 1)))))
 
     ;; ---- Accessors & Recording ----
 
@@ -178,21 +216,20 @@
 
     ;; ---- Composable Extension ----
 
+    ;; Hooks every outgoing LLM request (both main ReAct turns and auxiliary
+    ;; calls such as LLM-mode compaction) using the complete assembled request.
     (define (with-budget-guard budget)
       (unless (agent-budget? budget)
         (error "with-budget-guard: expected an agent-budget" budget))
       (make-agent-extension
         "budget-guard"
-        #f ; on-attach
-        #f ; context-provider
-        (lambda (ag) ; before-turn
-          (budget-check! budget (estimate-messages-tokens (agent-messages ag))))
-        (lambda (ag resp) ; after-turn
-          (let* ((usage (and resp (openai-response-usage resp)))
-                 (est-in (estimate-messages-tokens (agent-messages ag)))
-                 (est-out (if (and resp (string? (openai-response-content resp)))
-                              (estimate-text-tokens (openai-response-content resp))
-                              16)))
-            (budget-record-usage! budget usage est-in est-out)))
-        #f
-        #f))))
+        (lambda (ag) ; on-attach
+          (agent-add-llm-hook! ag
+            (lambda (_ag msgs schemas) ; before-llm
+              (budget-check! budget (estimate-request-tokens msgs schemas)))
+            (lambda (_ag msgs schemas resp) ; after-llm
+              (let* ((usage (and resp (openai-response-usage resp)))
+                     (est-in (estimate-request-tokens msgs schemas))
+                     (est-out (estimate-response-completion-tokens resp)))
+                (budget-record-usage! budget usage est-in est-out)))))
+        #f #f #f #f #f))))
