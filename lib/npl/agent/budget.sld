@@ -31,7 +31,7 @@
       (%make-agent-budget lock max-total max-prompt max-steps
                           in-cost-1k out-cost-1k
                           prompt-tokens completion-tokens
-                          last-prompt-tokens turns)
+                          last-prompt-tokens turns in-flight-turns)
       agent-budget?
       (lock budget-lock)
       (max-total budget-max-total-tokens)
@@ -42,7 +42,8 @@
       (prompt-tokens budget-prompt-tokens-raw budget-prompt-tokens-set!)
       (completion-tokens budget-completion-tokens-raw budget-completion-tokens-set!)
       (last-prompt-tokens budget-last-prompt-tokens-raw budget-last-prompt-tokens-set!)
-      (turns budget-turns-raw budget-turns-set!))
+      (turns budget-turns-raw budget-turns-set!)
+      (in-flight-turns budget-in-flight-turns-raw budget-in-flight-turns-set!))
 
     (define (with-budget-lock b thunk)
       (let ((mtx (budget-lock b)))
@@ -70,7 +71,7 @@
          (%make-agent-budget (make-mutex "agent-budget")
                              max-total-tokens max-prompt-tokens max-steps
                              in-cost-1k out-cost-1k
-                             0 0 0 0))))
+                             0 0 0 0 0))))
 
     ;; ---- Token Estimation ----
 
@@ -199,20 +200,68 @@
             (budget-last-prompt-tokens-set! b pt)
             (budget-turns-set! b (+ (budget-turns-raw b) 1))))))
 
-    (define (budget-check! b next-prompt-estimate)
-      (let* ((sum (budget-summary b))
+    (define (budget-summary-unlocked b)
+      (let* ((pt (budget-prompt-tokens-raw b))
+             (ct (budget-completion-tokens-raw b))
+             (tot (+ pt ct))
+             (max-t (budget-max-total-tokens b))
+             (cost (+ (* (/ pt 1000.0) (budget-in-cost-1k b))
+                      (* (/ ct 1000.0) (budget-out-cost-1k b)))))
+        (list (cons 'prompt-tokens pt)
+              (cons 'completion-tokens ct)
+              (cons 'total-tokens tot)
+              (cons 'last-prompt-tokens (budget-last-prompt-tokens-raw b))
+              (cons 'turns (budget-turns-raw b))
+              (cons 'max-total-tokens max-t)
+              (cons 'remaining-tokens (and max-t (max 0 (- max-t tot))))
+              (cons 'estimated-cost cost))))
+
+    (define (budget-check-unlocked! b next-prompt-estimate)
+      (let* ((sum (budget-summary-unlocked b))
              (tot (cdr (assq 'total-tokens sum)))
-             (turns (cdr (assq 'turns sum)))
+             (effective-turns (+ (budget-turns-raw b) (budget-in-flight-turns-raw b)))
              (max-tot (budget-max-total-tokens b))
              (max-pmt (budget-max-prompt-tokens b))
              (max-st (budget-max-steps b)))
         (when (and max-tot (>= tot max-tot))
           (raise (make-budget-exceeded-error "max-total-tokens exceeded" sum)))
-        (when (and max-st (>= turns max-st))
+        (when (and max-st (>= effective-turns max-st))
           (raise (make-budget-exceeded-error "max-steps exceeded" sum)))
         (when (and max-pmt next-prompt-estimate (> next-prompt-estimate max-pmt))
           (raise (make-budget-exceeded-error "max-prompt-tokens exceeded" sum)))
         #t))
+
+    (define (budget-check! b next-prompt-estimate)
+      (with-budget-lock b
+        (lambda () (budget-check-unlocked! b next-prompt-estimate))))
+
+    ;; Atomically verify budget and reserve one in-flight turn so concurrent
+    ;; subagents sharing a budget cannot both pass the final `--budget-steps` slot.
+    (define (budget-reserve-turn! b next-prompt-estimate)
+      (with-budget-lock b
+        (lambda ()
+          (budget-check-unlocked! b next-prompt-estimate)
+          (budget-in-flight-turns-set! b (+ (budget-in-flight-turns-raw b) 1))
+          #t)))
+
+    ;; Release an in-flight turn reservation when a provider request fails
+    ;; (failed requests do not consume a completed turn).
+    (define (budget-release-turn! b)
+      (with-budget-lock b
+        (lambda ()
+          (budget-in-flight-turns-set! b (max 0 (- (budget-in-flight-turns-raw b) 1))))))
+
+    ;; Settle an in-flight turn reservation into recorded usage on response.
+    (define (budget-settle-turn! b usage fallback-prompt fallback-completion)
+      (let* ((pt (or (usage-int usage 'prompt_tokens) fallback-prompt 0))
+             (ct (or (usage-int usage 'completion_tokens) fallback-completion 0)))
+        (with-budget-lock b
+          (lambda ()
+            (budget-in-flight-turns-set! b (max 0 (- (budget-in-flight-turns-raw b) 1)))
+            (budget-prompt-tokens-set! b (+ (budget-prompt-tokens-raw b) pt))
+            (budget-completion-tokens-set! b (+ (budget-completion-tokens-raw b) ct))
+            (budget-last-prompt-tokens-set! b pt)
+            (budget-turns-set! b (+ (budget-turns-raw b) 1))))))
 
     ;; ---- Composable Extension ----
 
@@ -226,10 +275,12 @@
         (lambda (ag) ; on-attach
           (agent-add-llm-hook! ag
             (lambda (_ag msgs schemas) ; before-llm
-              (budget-check! budget (estimate-request-tokens msgs schemas)))
-            (lambda (_ag msgs schemas resp) ; after-llm
-              (let* ((usage (and resp (openai-response-usage resp)))
-                     (est-in (estimate-request-tokens msgs schemas))
-                     (est-out (estimate-response-completion-tokens resp)))
-                (budget-record-usage! budget usage est-in est-out)))))
+              (budget-reserve-turn! budget (estimate-request-tokens msgs schemas)))
+            (lambda (_ag msgs schemas resp) ; after-llm (resp is #f on request failure)
+              (if resp
+                  (let* ((usage (openai-response-usage resp))
+                         (est-in (estimate-request-tokens msgs schemas))
+                         (est-out (estimate-response-completion-tokens resp)))
+                    (budget-settle-turn! budget usage est-in est-out))
+                  (budget-release-turn! budget)))))
         #f #f #f #f #f))))

@@ -224,8 +224,13 @@
     (define (track-active-task! srv task)
       (with-mutex (acp-server-state-lock srv)
         (lambda ()
-          (acp-server-active-tasks-set! srv
-            (cons task (acp-server-active-tasks srv))))))
+          (let ((live (let loop ((xs (acp-server-active-tasks srv)) (acc '()))
+                        (cond
+                          ((null? xs) (reverse acc))
+                          ((memq (task-status (car xs)) '(completed failed))
+                           (loop (cdr xs) acc))
+                          (else (loop (cdr xs) (cons (car xs) acc)))))))
+            (acp-server-active-tasks-set! srv (cons task live))))))
 
     (define (drain-active-tasks! srv)
       (let ((tasks (with-mutex (acp-server-state-lock srv)
@@ -398,8 +403,6 @@
     (define (execute-session-prompt! srv id sess prompt-text)
       (let ((sid (acp-session-id sess))
             (ag (acp-session-agent sess)))
-        (acp-session-cancelled-set! sess #f)
-        (agent-reset-cancel! ag)
         (guard (exn
                  ((agent-cancelled-error? exn)
                   (persist-session! srv sess)
@@ -456,11 +459,17 @@
       (let* ((sid (jref params 'sessionId #f))
              (sess (and (string? sid) (find-session srv sid))))
         (cond
+          ((not (string? sid))
+           (send-error! srv id -32602 "Invalid params: sessionId must be a string"))
           ((not sess)
-           (send-error! srv id -32002 (string-append "Unknown session: " (or sid ""))))
+           (send-error! srv id -32002 (string-append "Unknown session: " sid)))
           ((not (acquire-session-prompt! srv sess))
            (send-error! srv id -32000 (string-append "Session already has an active prompt: " sid)))
           (else
+           ;; Reset cancellation on the reader thread before scheduling so a
+           ;; session/cancel arriving while the worker is queued is never lost.
+           (acp-session-cancelled-set! sess #f)
+           (agent-reset-cancel! (acp-session-agent sess))
            (let* ((prompt-text (extract-prompt-text (jref params 'prompt '#())))
                   (run-thunk (lambda ()
                               (dynamic-wind

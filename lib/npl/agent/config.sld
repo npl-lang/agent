@@ -412,7 +412,8 @@
                       (api-key (or (alist-ref-sym-or-str cli-opts 'api-key "api_key" #f)
                                    (and (not untrusted-ws-endpoint?)
                                         (env-non-empty "OPENAI_API_KEY"))
-                                   (and (not untrusted-ws-endpoint?)
+                                   (and (or (not from-workspace?) trust-workspace?)
+                                        (not untrusted-ws-endpoint?)
                                         (string? api-key-env-name)
                                         (env-non-empty api-key-env-name))
                                    (alist-ref-sym-or-str prof 'api-key "api_key" #f)
@@ -557,10 +558,16 @@
          (unless (agent-app-config? app-cfg)
            (error "load-configured-agent-image: expected an agent-app-config" app-cfg))
          (let* ((ekeys (app-config-explicit-keys app-cfg))
-                (base-override (and (memq 'base-url ekeys)
-                                    (app-config-base-url app-cfg)))
+                (api-key (app-config-api-key app-cfg))
+                (has-key? (and (string? api-key) (> (string-length api-key) 0)))
+                ;; Security (CWE-522): Do not pair an ambient API key with an
+                ;; unverified endpoint saved inside an .nplimg file; pin to the
+                ;; authorized launch base-url whenever credentials are present.
+                (base-override (if (or (memq 'base-url ekeys) has-key?)
+                                   (app-config-base-url app-cfg)
+                                   #f))
                 (loaded (agent-load-image img-path
-                                          (app-config-api-key app-cfg)
+                                          api-key
                                           tools sched
                                           base-override)))
            (apply-explicit-overrides! loaded app-cfg)
