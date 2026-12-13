@@ -57,17 +57,19 @@
         ((string=? (substring haystack i (+ i nlen)) needle) #t)
         (else (loop (+ i 1)))))))
 
-;; ---- 1. NPL-Object-Native Memory Store ----
+;; ---- 1. NPL-Object-Native Memory Store & Bounded Context Preview ----
 
 (test-equal "agent-memory-rich-objects-and-concurrency"
-  (list #t '(a (b . 2)) #(10 20 30) #u8(1 2 255) 2 '(plan) 8)
+  (list #t '(a (b . 2)) #(10 20 30) #u8(1 2 255) 2 '(plan) 8 #t)
   (let ((mem (make-agent-memory)))
     (memory-put! mem 'plan '(a (b . 2)) '(plan core))
     (memory-put! mem 'vec #(10 20 30) '(data))
     (memory-put! mem 'raw #u8(1 2 255) '(binary))
     (memory-put! mem 'plan '(a (b . 2)) '(plan))
+    (memory-put! mem 'huge (make-string 500 #\x) '(big))
     (let* ((copy (agent-memory-copy mem))
            (_ (memory-put! copy 'only-in-copy 999))
+           (ctx-str (memory->context-string mem))
            ;; Concurrent virtual-thread writes
            (sched (make-agent-scheduler 4))
            (cmem (make-agent-memory))
@@ -82,12 +84,13 @@
             (memory-get mem 'raw)
             (memory-entry-version (memory-ref-entry mem 'plan))
             (map memory-entry-key (memory-find-by-tag mem 'plan))
-            (memory-size cmem)))))
+            (memory-size cmem)
+            (string-contains? ctx-str "use memory_get for full datum")))))
 
-;; ---- 2. Capability-Isolated NPL Code Mode ----
+;; ---- 2. Capability-Isolated NPL Code Mode: Safe Stdlib, PRNG & Binding Summary ----
 
-(test-equal "npl-code-mode-persistence-and-isolation"
-  (list '(4 9 16) 61 #t)
+(test-equal "npl-code-mode-stdlib-prng-and-isolation"
+  (list '(4 9 16) 61 '(1 2 3 5 9) '(0 2 4 6) #t #t #t #t)
   (call-with-values
     (lambda ()
       (npl-code-eval "(define (sq x) (* x x)) (map sq '(2 3 4))" '()))
@@ -96,11 +99,36 @@
         (lambda ()
           (npl-code-eval "(+ (sq 5) (sq 6))" b1))
         (lambda (r2 b2)
-          (let ((blocked?
-                  (guard (exn (else #t))
-                    (npl-code-eval "(import (npl fs)) (fs-current-directory)" b2)
-                    #f)))
-            (list r1 r2 blocked?)))))))
+          (call-with-values
+            (lambda ()
+              (npl-code-eval "(list-sort < '(5 2 9 1 3))" b2))
+            (lambda (sorted _b3)
+              (call-with-values
+                (lambda ()
+                  (npl-code-eval "(list-tabulate 4 (lambda (i) (* i 2)))" b2))
+                (lambda (tab _b4)
+                  (call-with-values
+                    (lambda ()
+                      (npl-code-eval
+                        "(random-seed! 12345) (let ((a (random 100)) (r (random-real))) (random-seed! 12345) (and (= a (random 100)) (>= r 0.0) (< r 1.0)))"
+                        b2))
+                    (lambda (prng-ok? _b5)
+                      (let* ((import-err
+                               (guard (exn ((error-object? exn) (error-object-message exn)))
+                                 (npl-code-eval "(import (npl fs)) (fs-current-directory)" b2)
+                                 ""))
+                             (ctx-str (code-bindings->context-string b2))
+                             (reg (make-standard-tool-registry))
+                             (ctx (make-tool-context (make-agent-memory) (vector b2)
+                                                     (make-agent-scheduler 2) (lambda (p) p)))
+                             (eval-h (tool-handler (tool-registry-ref reg "npl_eval")))
+                             (stored-msg (eval-h (list (cons 'code "(sq 7)")
+                                                       (cons 'store_as "sq7"))
+                                                 ctx)))
+                        (list r1 r2 sorted tab prng-ok?
+                              (string-contains? import-err "pre-loaded libraries")
+                              (string-contains? ctx-str "- (sq x)")
+                              (string-contains? stored-msg "stored in memory key 'sq7"))))))))))))))
 
 ;; ---- 3. Workspace-Scoped FS Tools & Path Traversal Guard ----
 
@@ -172,11 +200,58 @@
           raced
           (cdr (assq 'completed stats)))))
 
-;; ---- 5. End-to-End Mock OpenAI HTTP/1.1 Server Tests ----
+;; ---- 5. Deterministic Session Compaction (Preserves Tool-Call Pairs) ----
+
+(test-equal "session-compaction-preserves-tool-call-pairs"
+  (list 3 4 #t "assistant" "tool")
+  (let ((msgs (list
+                (make-user-message "turn 1")
+                (make-assistant-message "reply 1")
+                (make-user-message "turn 2")
+                (make-assistant-message #f (list (make-openai-tool-call "c1" "npl_eval" "{}" '())))
+                (make-tool-message "c1" "npl_eval" "42")
+                (make-assistant-message "reply 2"))))
+    (call-with-values
+      (lambda () (compact-messages msgs 2))
+      (lambda (compacted dropped)
+        ;; Keeping 2 logical units: [assistant(c1) + tool(c1)] and [assistant("reply 2")]
+        ;; Plus 1 summary message => 4 messages total.
+        (list dropped
+              (length compacted)
+              (string-contains? (message-content (car compacted)) "[Compacted Session Summary")
+              (message-role (cadr compacted))
+              (message-role (caddr compacted)))))))
+
+;; ---- 6. AGENTS.md & .agents/skills Discovery & Progressive Loading ----
+
+(test-equal "workspace-agents-md-and-skills-discovery"
+  (list "Follow NPL-first engineering." '("alpha-skill") #t "Use alpha workflow.")
+  (let ((tmp (make-temporary-directory)))
+    (dynamic-wind
+      (lambda () (values))
+      (lambda ()
+        (write-file-string (path-join tmp "AGENTS.md") "  Follow NPL-first engineering.\n")
+        (make-directory* (path-join tmp ".agents/skills/alpha-skill"))
+        (write-file-string
+          (path-join tmp ".agents/skills/alpha-skill/SKILL.md")
+          "---\nname: alpha-skill\ndescription: \"Run alpha checks\"\n---\nUse alpha workflow.\n")
+        (let* ((agents-md (discover-agents-md tmp))
+               (skills (discover-skills tmp))
+               (cat (skills-catalog-string skills))
+               (loader (make-load-skill-tool skills))
+               (ctx (make-tool-context (make-agent-memory) (vector '())
+                                       (make-agent-scheduler 1) (lambda (p) p)))
+               (body ((tool-handler loader) (list (cons 'name "alpha-skill")) ctx)))
+          (list agents-md
+                (map skill-spec-name skills)
+                (string-contains? cat "alpha-skill: Run alpha checks")
+                body)))
+      (lambda () (delete-directory* tmp)))))
+
+;; ---- 7. End-to-End Mock OpenAI HTTP/1.1 Server Tests ----
 
 (parameterize ((current-http-proxy #f))
   (let* ((auth-seen (make-atomic-box #f))
-         (req-count (make-atomic-box 0))
          (handler
            (lambda (req)
              (let* ((uri (http-request-uri req))
@@ -199,7 +274,7 @@
                          (last-content (or (jref last-msg 'content "") ""))
                          (sys-content (jref (car msgs) 'content "")))
                     (cond
-                      ;; Scenario 1: Code Mode + Object Memory multi-turn
+                      ;; Scenario 1: Code Mode + Object Memory + Code Bindings Context
                       ((and (string=? last-role "user")
                             (string-contains? last-content "CODE_MODE_TASK"))
                        (make-http-response 200 '(("Content-Type" . "application/json"))
@@ -209,18 +284,23 @@
                                          (cons 'store_as "squares")))))))
                       ((and (string=? last-role "tool")
                             (string=? (jref last-msg 'tool_call_id "") "call_cm_1"))
-                       ;; Verify squares appeared in system NPL object memory!
-                       (if (string-contains? sys-content "- squares (code-mode) = (4 9 16)")
+                       (if (and (not (string-contains? sys-content "NPL Object Memory:"))
+                                (not (string-contains? sys-content "Persistent NPL Code Mode"))
+                                (string-contains? last-content "<runtime_context>")
+                                (string-contains? last-content "- squares (code-mode) = (4 9 16)")
+                                (string-contains? last-content "- (sq x)"))
                            (make-http-response 200 '(("Content-Type" . "application/json"))
                              (make-openai-ok-json #f
                                (list (make-mock-tool-call "call_cm_2" "npl_eval"
                                        (list (cons 'code "(+ (sq 5) (sq 6))"))))))
                            (make-http-response 200 '(("Content-Type" . "application/json"))
-                             (make-openai-ok-json "ERROR: memory missing" '()))))
+                             (make-openai-ok-json "ERROR: memory or bindings context missing" '()))))
                       ((and (string=? last-role "tool")
                             (string=? (jref last-msg 'tool_call_id "") "call_cm_2"))
-                       (make-http-response 200 '(("Content-Type" . "application/json"))
-                         (make-openai-ok-json (string-append "sum=" last-content) '())))
+                       (let ((val-ok? (and (string-contains? last-content "61")
+                                           (not (string-contains? sys-content "NPL Object Memory:")))))
+                         (make-http-response 200 '(("Content-Type" . "application/json"))
+                           (make-openai-ok-json (if val-ok? "sum=61" (string-append "bad:" last-content)) '()))))
 
                       ;; Scenario 2: Parallel tool calls in one turn
                       ((and (string=? last-role "user")
@@ -232,7 +312,6 @@
                                  (make-mock-tool-call "p3" "slow_echo" (list (cons 'tag "C")))))))
                       ((and (string=? last-role "tool")
                             (string=? (jref last-msg 'tool_call_id "") "p3"))
-                       ;; Collect last 3 tool messages in order
                        (let* ((rev (reverse msgs))
                               (c3 (jref (car rev) 'content ""))
                               (c2 (jref (cadr rev) 'content ""))
@@ -251,14 +330,19 @@
                             (string-contains? last-content "CHILD_WORK"))
                        (make-http-response 200 '(("Content-Type" . "application/json"))
                          (make-openai-ok-json
-                           (if (string-contains? sys-content "- shared-seed (seed) = 42")
+                           (if (and (not (string-contains? sys-content "NPL Object Memory:"))
+                                    (string-contains? last-content "- shared-seed (seed) = 42"))
                                "child-ok:42"
                                "child-missing-seed")
                            '())))
                       ((and (string=? last-role "tool")
                             (string=? (jref last-msg 'tool_call_id "") "sub1"))
                        (make-http-response 200 '(("Content-Type" . "application/json"))
-                         (make-openai-ok-json (string-append "parent-got:" last-content) '())))
+                         (make-openai-ok-json
+                           (if (string-contains? last-content "child-ok:42")
+                               "parent-got:child-ok:42"
+                               (string-append "parent-got:" last-content))
+                           '())))
 
                       ;; Scenario 4: HITL shift/reset interrupt & resume
                       ((and (string=? last-role "user")
@@ -284,9 +368,28 @@
                                    (list (cons 'code "(* factor 6)")))))))
                       ((and (string=? last-role "tool")
                             (string=? (jref last-msg 'tool_call_id "") "mig1"))
+                       (let ((ok? (and (string-contains? last-content "42")
+                                       (not (string-contains? sys-content "NPL Object Memory:"))
+                                       (not (string-contains? sys-content "Persistent NPL Code Mode")))))
+                         (make-http-response 200 '(("Content-Type" . "application/json"))
+                           (make-openai-ok-json
+                             (if ok? "migrated-result=42" (string-append "cache-broken:" sys-content)) '()))))
+
+                      ;; Scenario 6: Composable workspace context (AGENTS.md + load_skill)
+                      ((and (string=? last-role "user")
+                            (string-contains? last-content "WORKSPACE_SKILL_TASK"))
+                       (if (and (string-contains? sys-content "Project Instructions (AGENTS.md)")
+                                (string-contains? sys-content "deploy-guide: Release checklist"))
+                           (make-http-response 200 '(("Content-Type" . "application/json"))
+                             (make-openai-ok-json #f
+                               (list (make-mock-tool-call "sk1" "load_skill"
+                                       (list (cons 'name "deploy-guide"))))))
+                           (make-http-response 200 '(("Content-Type" . "application/json"))
+                             (make-openai-ok-json "ERROR: workspace context missing" '()))))
+                      ((and (string=? last-role "tool")
+                            (string=? (jref last-msg 'tool_call_id "") "sk1"))
                        (make-http-response 200 '(("Content-Type" . "application/json"))
-                         (make-openai-ok-json
-                           (string-append "migrated-result=" last-content) '())))
+                         (make-openai-ok-json (string-append "skill-body:" last-content) '())))
 
                       (else
                        (make-http-response 200 '(("Content-Type" . "application/json"))
@@ -297,7 +400,7 @@
     (dynamic-wind
       (lambda () (values))
       (lambda ()
-        ;; 5a. OpenAI error handling on 401
+        ;; 7a. OpenAI error handling on 401
         (test-equal "openai-http-401-error"
           '(401 "invalid api key")
           (guard (exn
@@ -307,18 +410,18 @@
               (openai-chat-completion bad-cfg (list (make-user-message "hi")))
               'unexpected-success)))
 
-        ;; 5b. Multi-turn Code Mode + NPL Object Memory
+        ;; 7b. Multi-turn Code Mode + NPL Object Memory + Code Bindings Context
         (test-equal "e2e-code-mode-and-memory"
           (list "sum=61" '(4 9 16) "Bearer test-secret-key" 3)
           (let* ((cfg (make-openai-config base-url "test-secret-key" "mock-gpt"))
-                 (ag (make-agent cfg))
+                 (ag (agent-use! (make-agent cfg) (with-code-bindings-context)))
                  (ans (agent-run! ag "CODE_MODE_TASK")))
             (list ans
                   (memory-get (agent-memory ag) 'squares)
                   (atomic-box-ref auth-seen (memory-order acquire))
                   (agent-step-count ag))))
 
-        ;; 5c. Concurrent tool execution on virtual threads
+        ;; 7c. Concurrent tool execution on virtual threads
         (test-equal "e2e-parallel-tool-calls"
           "done:A,done:B,done:C"
           (let* ((cfg (make-openai-config base-url "test-secret-key" "mock-gpt"))
@@ -333,7 +436,7 @@
                  (ag (make-agent cfg "You are a parallel test agent." tools)))
             (agent-run! ag "PARALLEL_TOOLS_TASK")))
 
-        ;; 5d. Sub-agent delegation with memory snapshot inheritance
+        ;; 7d. Sub-agent delegation with memory snapshot inheritance
         (test-equal "e2e-subagent-delegation"
           "parent-got:child-ok:42"
           (let* ((cfg (make-openai-config base-url "test-secret-key" "mock-gpt"))
@@ -343,7 +446,7 @@
             (memory-put! (agent-memory ag) 'shared-seed 42 '(seed))
             (agent-run! ag "DELEGATE_TASK")))
 
-        ;; 5e. Delimited continuation HITL interrupt, deny, and approve
+        ;; 7e. Delimited continuation HITL interrupt, deny, and approve
         (test-equal "e2e-hitl-shift-reset-interrupt"
           (list #t "deploy_release" "deploy-aborted" "deploy-finished:deployed-v1.2")
           (let* ((cfg (make-openai-config base-url "test-secret-key" "mock-gpt"))
@@ -371,7 +474,47 @@
                   res-deny
                   res-approve)))
 
-        ;; 5f. Checkpoint/Rewind + Portable Image Dump & Cross-Session Migration
+        ;; 7f. Composable Budget Guard, Auto-Compact, and Workspace Skills
+        (test-equal "e2e-composable-budget-compact-and-skills"
+          (list "skill-body:Run npl --locked test first." 40 2 #t #t)
+          (let ((tmp (make-temporary-directory)))
+            (dynamic-wind
+              (lambda () (values))
+              (lambda ()
+                (write-file-string (path-join tmp "AGENTS.md") "Always verify with npl test.")
+                (make-directory* (path-join tmp ".agents/skills/deploy-guide"))
+                (write-file-string
+                  (path-join tmp ".agents/skills/deploy-guide/SKILL.md")
+                  "---\nname: deploy-guide\ndescription: Release checklist\n---\nRun npl --locked test first.\n")
+                (let* ((cfg (make-openai-config base-url "test-secret-key" "mock-gpt"))
+                       ;; Budget allows 2 turns (20 tokens/turn = 40), blocks 3rd turn
+                       (budget (make-agent-budget 40 #f #f))
+                       (ag (make-agent cfg "Composable test agent.")))
+                  (agent-use! ag (with-workspace-context tmp))
+                  (agent-use! ag (with-auto-compact 15 2 'deterministic))
+                  (agent-use! ag (with-budget-guard budget))
+                  (let* ((ans (agent-run! ag "WORKSPACE_SKILL_TASK"))
+                         (tot (budget-total-tokens budget))
+                         (turns (budget-turns budget))
+                         (exceeded?
+                           (guard (exn ((budget-exceeded-error? exn) #t))
+                             (agent-run! ag "SHOULD_EXCEED_BUDGET")
+                             #f))
+                         ;; Verify auto-compact fired on the 2nd turn or manual compact works
+                         (compacted?
+                           (let ((ag2 (make-agent cfg "Compact test.")))
+                             (agent-use! ag2 (with-auto-compact 20 2 'deterministic))
+                             (agent-add-message! ag2 (make-user-message (make-string 120 #\a)))
+                             (agent-add-message! ag2 (make-assistant-message (make-string 120 #\b)))
+                             (agent-add-message! ag2 (make-user-message (make-string 120 #\c)))
+                             (agent-add-message! ag2 (make-assistant-message (make-string 120 #\d)))
+                             (agent-run! ag2 "ping")
+                             (string-contains? (message-content (car (agent-messages ag2)))
+                                               "[Compacted Session Summary"))))
+                    (list ans tot turns exceeded? compacted?))))
+              (lambda () (delete-directory* tmp)))))
+
+        ;; 7g. Checkpoint/Rewind + Portable Image Dump & Cross-Session Migration
         (test-equal "e2e-checkpoint-and-image-migration"
           (list 'v1 #f #u8(1 2 3 4) #(alpha beta) "migrated-result=42")
           (let ((tmp (make-temporary-directory)))
@@ -381,72 +524,131 @@
                 (let* ((cfg (make-openai-config base-url "super-secret-api-key" "mock-gpt"))
                        (ag (make-agent cfg))
                        (img-path (path-join tmp "session.nplimg")))
-                  ;; Seed rich NPL objects & persistent Code Mode binding
                   (memory-put! (agent-memory ag) 'stage 'v1 '(checkpoint))
-                  (memory-put! (agent-memory ag) 'blob #u8(1 2 3 4) '(bin))
-                  (memory-put! (agent-memory ag) 'tags #(alpha beta) '(meta))
                   (agent-checkpoint! ag 'before-mutation)
                   (memory-put! (agent-memory ag) 'stage 'corrupted '(checkpoint))
                   (agent-restore-checkpoint! ag 'before-mutation)
-                  (let ((restored-stage (memory-get (agent-memory ag) 'stage)))
-                    ;; Define a persistent Code-Mode variable via npl_eval tool
-                    (let ((eval-tool (tool-registry-ref (agent-tools ag) "npl_eval"))
-                          (ctx (make-tool-context (agent-memory ag)
-                                                  (vector (agent-code-bindings ag))
-                                                  (agent-scheduler ag)
-                                                  (lambda (p) p))))
-                      ((tool-handler eval-tool) (list (cons 'code "(define factor 7) factor")) ctx)
-                      ;; Persist bindings onto agent via image dump after running through agent
-                      (let* ((ag2 (make-agent cfg)))
-                        (memory-put! (agent-memory ag2) 'blob #u8(1 2 3 4) '(bin))
-                        (memory-put! (agent-memory ag2) 'tags #(alpha beta) '(meta))
-                        ;; Run one real turn defining `factor` in Code Mode via mock server?
-                        ;; Better: seed via npl_eval inside agent-step or use a small turn:
-                        (agent-run! ag2 "CODE_MODE_TASK")
-                        ;; Now also define factor via direct tool invocation on ag2's own box:
-                        ;; Instead, dump ag2 and verify `sq` (defined during CODE_MODE_TASK) + blob + tags migrate!
-                        (agent-dump-image ag2 img-path)
-                        (let* ((raw-text (read-file-string img-path))
-                               (leaked-key? (string-contains? raw-text "super-secret-api-key"))
-                               ;; Load into a brand new agent with fresh tools & API key
-                               (ag3 (agent-load-image img-path "new-machine-key"
-                                                      (make-standard-tool-registry)
-                                                      (make-agent-scheduler 4)
-                                                      base-url))
-                               ;; Define factor=7 inside migrated session and continue conversation
-                               (_ (call-with-values
-                                    (lambda () (npl-code-eval "(sq 6)" (agent-code-bindings ag3)))
-                                    (lambda (v _b)
-                                      (unless (= v 36)
-                                        (error "migrated code-mode binding sq failed" v)))))
-                               ;; Verify round-trip image with factor=7 via string dump/load
-                               (img-with-factor
-                                 (let* ((d (agent-snapshot-image ag3))
-                                        ;; Inject factor=7 binding cleanly via image API
-                                        (patched
-                                          (make-agent-image-datum
-                                            (agent-image-ref d 'agent-id "m")
-                                            (agent-image-ref d 'config '())
-                                            (agent-image-ref d 'system-prompt "")
-                                            (agent-image-ref d 'messages '())
-                                            (agent-image-ref d 'memory '())
-                                            (cons (cons 'factor (cons 'val 7))
-                                                  (agent-image-ref d 'code-bindings '()))
-                                            (agent-image-ref d 'step-count 0)
-                                            (agent-image-ref d 'max-steps 16)
-                                            (agent-image-ref d 'checkpoints '())
-                                            (agent-image-ref d 'tool-names '()))))
-                                   (agent-image->string patched)))
-                               (ag4 (agent-load-image-string img-with-factor "new-machine-key"
-                                                             (make-standard-tool-registry)
-                                                             (make-agent-scheduler 4)
-                                                             base-url))
-                               (final-ans (agent-run! ag4 "AFTER_MIGRATION")))
-                          (list restored-stage
-                                leaked-key?
-                                (memory-get (agent-memory ag3) 'blob)
-                                (memory-get (agent-memory ag3) 'tags)
-                                final-ans)))))))
+                  (let* ((restored-stage (memory-get (agent-memory ag) 'stage))
+                         (ag2 (agent-use! (make-agent cfg) (with-code-bindings-context))))
+                    (memory-put! (agent-memory ag2) 'blob #u8(1 2 3 4) '(bin))
+                    (memory-put! (agent-memory ag2) 'tags #(alpha beta) '(meta))
+                    (agent-eval! ag2 "(define factor 7)")
+                    (agent-run! ag2 "CODE_MODE_TASK")
+                    (agent-dump-image ag2 img-path)
+                    (let* ((raw-text (read-file-string img-path))
+                           (leaked-key? (string-contains? raw-text "super-secret-api-key"))
+                           (ag3 (agent-load-image img-path "new-machine-key"
+                                                  (make-standard-tool-registry)
+                                                  (make-agent-scheduler 4)
+                                                  base-url))
+                           (_ (unless (= (agent-eval! ag3 "(sq 6)") 36)
+                                (error "migrated code-mode binding sq failed")))
+                           (final-ans (agent-run! ag3 "AFTER_MIGRATION")))
+                      (list restored-stage
+                            leaked-key?
+                            (memory-get (agent-memory ag3) 'blob)
+                            (memory-get (agent-memory ag3) 'tags)
+                            final-ans)))))
+              (lambda () (delete-directory* tmp)))))
+
+        ;; 7h. Layered Config, Named Model Profiles & CLI Precedence
+        (test-equal "config-layered-profiles-and-cli-precedence"
+          (list "acp" "local" "http://127.0.0.1:11434/v1" "override-model" 0.25 50000 #f "<redacted>")
+          (let ((tmp (make-temporary-directory)))
+            (dynamic-wind
+              (lambda () (values))
+              (lambda ()
+                (let ((cfg-file (path-join tmp ".npl-agent.scm")))
+                  (write-file-string cfg-file
+                    "((default-profile . \"local\")
+                      (profiles
+                        (\"local\" . ((base-url . \"http://127.0.0.1:11434/v1\")
+                                    (model . \"qwen3.5:9b-mlx\")
+                                    (api-key . \"secret-local-key\")
+                                    (temperature . 0.25))))
+                      (budget (max-total-tokens . 50000)))")
+                  (call-with-values
+                    (lambda ()
+                      (parse-cli-args
+                        (list "acp" "--workspace" tmp "--model" "override-model" "--no-fs")))
+                    (lambda (subcmd opts _pos)
+                      (let* ((cfg (load-agent-app-config opts))
+                             (al (app-config->alist cfg)))
+                        (list subcmd
+                              (app-config-profile-name cfg)
+                              (app-config-base-url cfg)
+                              (app-config-model cfg)
+                              (app-config-temperature cfg)
+                              (app-config-budget-max-tokens cfg)
+                              (app-config-enable-fs? cfg)
+                              (cdr (assq 'api-key al))))))))
+              (lambda () (delete-directory* tmp)))))
+
+        ;; 7i. End-to-End Agent Client Protocol (ACP v1) Server & Session Reload
+        (test-equal "e2e-acp-v1-initialize-session-prompt-and-load"
+          (list 1 #t -32600 #t #t #t "end_turn" #t)
+          (let ((tmp (make-temporary-directory)))
+            (dynamic-wind
+              (lambda () (values))
+              (lambda ()
+                (let* ((sess-dir (path-join tmp "sessions"))
+                       (app-cfg (make-agent-app-config
+                                  base-url "test-secret-key" "mock-gpt" #f #f
+                                  "ACP test agent." tmp sess-dir
+                                  16 4 #f #f 12000 6 'deterministic
+                                  #t #t #t #f #f #f))
+                       (out1 (open-output-string))
+                       (srv1 (make-acp-server app-cfg out1)))
+                  ;; 1. initialize + invalid id:null + session/new
+                  (acp-handle-line! srv1
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}")
+                  (acp-handle-line! srv1
+                    "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"session/new\",\"params\":{}}")
+                  (acp-handle-line! srv1
+                    (string-append "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"" tmp "\"}}"))
+                  (let* ((lines1 (let ((in (open-input-string (get-output-string out1))))
+                                   (let loop ((acc '()))
+                                     (let ((l (read-line in)))
+                                       (if (eof-object? l) (reverse acc) (loop (cons (string->json l) acc)))))))
+                         (init-res (jref (car lines1) 'result '()))
+                         (err-res (jref (cadr lines1) 'error '()))
+                         (new-res (jref (caddr lines1) 'result '()))
+                         (sid (jref new-res 'sessionId ""))
+                         ;; 2. session/prompt with tool call (CODE_MODE_TASK)
+                         (out2 (open-output-string)))
+                    (acp-serve-ports! srv1
+                      (open-input-string
+                        (string-append
+                          "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\""
+                          sid
+                          "\",\"prompt\":[{\"type\":\"text\",\"text\":\"CODE_MODE_TASK\"}]}}\n"))
+                      out2)
+                    (let* ((raw2 (get-output-string out2))
+                           (has-tc? (string-contains? raw2 "\"sessionUpdate\":\"tool_call\""))
+                           (has-tcu? (string-contains? raw2 "\"sessionUpdate\":\"tool_call_update\""))
+                           (has-chunk? (string-contains? raw2 "sum=61"))
+                           (lines2 (let ((in (open-input-string raw2)))
+                                     (let loop ((acc '()))
+                                       (let ((l (read-line in)))
+                                         (if (eof-object? l) (reverse acc) (loop (cons (string->json l) acc)))))))
+                           (prompt-res (jref (car (reverse lines2)) 'result '()))
+                           ;; 3. Fresh ACP server instance reloads persisted .nplimg session!
+                           (out3 (open-output-string))
+                           (srv2 (make-acp-server app-cfg out3)))
+                      (acp-handle-line! srv2
+                        (string-append
+                          "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/load\",\"params\":{\"sessionId\":\""
+                          sid "\",\"cwd\":\"" tmp "\"}}"))
+                      (let ((raw3 (get-output-string out3)))
+                        (list (jref init-res 'protocolVersion 0)
+                              (jref (jref init-res 'agentCapabilities '()) 'loadSession #f)
+                              (jref err-res 'code 0)
+                              has-tc?
+                              has-tcu?
+                              has-chunk?
+                              (jref prompt-res 'stopReason "")
+                              (and (string-contains? raw3 "\"sessionUpdate\":\"user_message_chunk\"")
+                                   (string-contains? raw3 "sum=61"))))))))
               (lambda () (delete-directory* tmp))))))
       (lambda () (http-server-stop srv)))))
 

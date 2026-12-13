@@ -7,8 +7,13 @@
 ;;                             memory tools, and workspace-scoped FS tools
 ;;   - (npl agent scheduler) : Virtual-thread bounded scheduler & fan-out/race
 ;;   - (npl agent image)     : Portable S-expression session image codec
-;;   - (npl agent runtime)   : ReAct harness, HITL shift/reset interrupts,
-;;                             checkpoints, forking, and sub-agents
+;;   - (npl agent runtime)   : ReAct harness, prefix-cache-safe extensions (`agent-use!`),
+;;                             HITL shift/reset interrupts, checkpoints, sub-agents
+;;   - (npl agent budget)    : Token, step, and cost budget guard
+;;   - (npl agent compact)   : Deterministic & LLM session compaction
+;;   - (npl agent skills)    : AGENTS.md & .agents/skills progressive loader
+;;   - (npl agent config)    : Layered config, named model profiles, CLI parser & builder
+;;   - (npl agent acp)       : Agent Client Protocol (ACP v1) stdio JSON-RPC server
 (define-library (npl agent)
   (export
     ;; OpenAI client & messages
@@ -57,6 +62,7 @@
     tool-context-code-bindings-set! tool-context-scheduler
     tool-context-spawn-subagent
     npl-code-eval
+    code-bindings->context-string
     make-npl-eval-tool
     make-memory-tools
     make-fs-tools
@@ -77,13 +83,17 @@
     agent-image->string string->agent-image
     agent-image-dump-file agent-image-load-file
 
-    ;; Core agent runtime
+    ;; Core agent runtime & composable extensions
     make-agent agent?
     agent-id agent-config agent-system-prompt
-    agent-messages agent-memory agent-tools agent-scheduler
+    agent-messages agent-set-messages!
+    agent-memory agent-tools agent-scheduler
     agent-code-bindings agent-step-count agent-max-steps
-    agent-checkpoints
-    agent-register-tool! agent-add-message!
+    agent-checkpoints agent-last-response
+    agent-extensions agent-use!
+    make-agent-extension agent-extension? agent-extension-name
+    with-code-bindings-context
+    agent-register-tool! agent-add-message! agent-eval!
     agent-interrupt? agent-interrupt-call-id
     agent-interrupt-tool-name agent-interrupt-tool-args
     agent-interrupt-resume
@@ -92,10 +102,65 @@
     agent-snapshot-image agent-dump-image agent-dump-image-string
     agent-load-image agent-load-image-string
     agent-spawn-subagent
-    make-subagent-tool)
+    make-subagent-tool
+
+    ;; Budget & token accounting
+    make-agent-budget agent-budget?
+    budget-max-total-tokens budget-max-prompt-tokens budget-max-steps
+    budget-prompt-tokens budget-completion-tokens budget-total-tokens
+    budget-last-prompt-tokens budget-turns budget-estimated-cost
+    budget-summary budget-record-usage! budget-check!
+    budget-exceeded-error? budget-exceeded-reason budget-exceeded-summary
+    estimate-text-tokens estimate-messages-tokens
+    with-budget-guard
+
+    ;; Session compaction
+    compact-messages
+    agent-compact!
+    with-auto-compact
+
+    ;; AGENTS.md & .agents/skills progressive loader
+    skill-spec? skill-spec-name skill-spec-description
+    skill-spec-path skill-spec-body
+    discover-agents-md
+    parse-skill-file
+    discover-skills
+    skills-catalog-string
+    make-load-skill-tool
+    with-workspace-context
+
+    ;; Layered configuration & profiles
+    make-agent-app-config agent-app-config?
+    app-config-base-url app-config-api-key app-config-model
+    app-config-temperature app-config-max-tokens
+    app-config-system-prompt app-config-workspace app-config-session-dir
+    app-config-max-steps app-config-concurrency
+    app-config-budget-max-tokens app-config-budget-max-steps
+    app-config-compact-threshold app-config-compact-keep app-config-compact-mode
+    app-config-enable-fs? app-config-enable-skills? app-config-enable-subagent?
+    app-config-load-image app-config-profile-name app-config-config-path
+    app-config-with-workspace
+    app-config->openai-config
+    app-config->alist
+    load-agent-app-config
+    parse-cli-args
+    attach-configured-capabilities!
+    build-configured-agent
+
+    ;; Agent Client Protocol (ACP v1) server
+    ACP-PROTOCOL-VERSION
+    make-acp-server acp-server?
+    acp-handle-line!
+    acp-serve-ports!
+    acp-serve-stdio!)
   (import (npl agent openai)
           (npl agent memory)
           (npl agent tools)
           (npl agent scheduler)
           (npl agent image)
-          (npl agent runtime)))
+          (npl agent runtime)
+          (npl agent budget)
+          (npl agent compact)
+          (npl agent skills)
+          (npl agent config)
+          (npl agent acp)))
