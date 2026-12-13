@@ -26,6 +26,7 @@
           (scheme read)
           (scheme time)
           (scheme write)
+          (only (npl thread) make-mutex mutex-lock! mutex-unlock!)
           (npl json)
           (npl fs)
           (npl agent memory))
@@ -167,22 +168,34 @@
       *sandbox-env-cache*)
 
     ;; Pure-NPL LCG PRNG (31-bit modulus 2^31, upper 23 bits extracted)
+    ;; Synchronized with a mutex so concurrent virtual threads never race.
+    (define *prng-lock* (make-mutex "npl-prng"))
     (define *prng-state*
       (vector (let ((s (modulo (abs (exact (current-jiffy))) 2147483648)))
                 (if (= s 0) 123456789 s))))
 
+    (define (with-prng-lock thunk)
+      (dynamic-wind
+        (lambda () (mutex-lock! *prng-lock*))
+        thunk
+        (lambda () (mutex-unlock! *prng-lock*))))
+
     (define (prng-next-bits!)
-      (let* ((s (vector-ref *prng-state* 0))
-             (next (modulo (+ (* s 1103515245) 12345) 2147483648)))
-        (vector-set! *prng-state* 0 next)
-        (quotient next 256)))
+      (with-prng-lock
+        (lambda ()
+          (let* ((s (vector-ref *prng-state* 0))
+                 (next (modulo (+ (* s 1103515245) 12345) 2147483648)))
+            (vector-set! *prng-state* 0 next)
+            (quotient next 256)))))
 
     (define (npl-random-seed! seed)
       (unless (number? seed)
         (error "random-seed!: expected a number" seed))
       (let ((s (modulo (abs (exact (truncate seed))) 2147483648)))
-        (vector-set! *prng-state* 0 (if (= s 0) 1 s))
-        s))
+        (with-prng-lock
+          (lambda ()
+            (vector-set! *prng-state* 0 (if (= s 0) 1 s))
+            s))))
 
     (define (npl-random-real)
       (/ (inexact (prng-next-bits!)) 8388608.0))

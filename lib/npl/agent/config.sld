@@ -29,6 +29,7 @@
           load-agent-app-config
           parse-cli-args
           attach-configured-capabilities!
+          load-configured-agent-image
           build-configured-agent)
   (import (scheme base)
           (scheme case-lambda)
@@ -306,14 +307,15 @@
                  (loop (cdr rest) cmd (cons (cons 'enable-subagent #f) opts) pos))
                 ((string=? a "--trust-workspace-config")
                  (loop (cdr rest) cmd (cons (cons 'trust-workspace-config #t) opts) pos))
-                ((and (pair? (cdr rest))
-                      (member a '("--config" "--profile" "--base-url" "--api-key"
-                                  "--model" "--temperature" "--max-tokens"
-                                  "--max-steps" "--concurrency"
-                                  "--budget-tokens" "--budget-steps"
-                                  "--compact-tokens" "--compact-keep" "--compact-mode"
-                                  "--workspace" "--session-dir"
-                                  "--system-prompt" "--load")))
+                ((member a '("--config" "--profile" "--base-url" "--api-key"
+                             "--model" "--temperature" "--max-tokens"
+                             "--max-steps" "--concurrency"
+                             "--budget-tokens" "--budget-steps"
+                             "--compact-tokens" "--compact-keep" "--compact-mode"
+                             "--workspace" "--session-dir"
+                             "--system-prompt" "--load"))
+                 (when (null? (cdr rest))
+                   (error "parse-cli-args: missing value for option" a))
                  (let ((val (cadr rest))
                        (key (cond
                               ((string=? a "--config") 'config)
@@ -543,6 +545,28 @@
           (agent-set-max-steps! ag (app-config-max-steps app-cfg)))
         ag))
 
+    ;; Loads a persisted .nplimg session while preserving saved model/endpoint
+    ;; values unless explicitly overridden in `app-cfg`, and attaches capabilities.
+    (define load-configured-agent-image
+      (case-lambda
+        ((img-path app-cfg budget)
+         (load-configured-agent-image img-path app-cfg budget
+                                      (build-configured-tools app-cfg)
+                                      (make-agent-scheduler (app-config-concurrency app-cfg))))
+        ((img-path app-cfg budget tools sched)
+         (unless (agent-app-config? app-cfg)
+           (error "load-configured-agent-image: expected an agent-app-config" app-cfg))
+         (let* ((ekeys (app-config-explicit-keys app-cfg))
+                (base-override (and (memq 'base-url ekeys)
+                                    (app-config-base-url app-cfg)))
+                (loaded (agent-load-image img-path
+                                          (app-config-api-key app-cfg)
+                                          tools sched
+                                          base-override)))
+           (apply-explicit-overrides! loaded app-cfg)
+           (attach-configured-capabilities! loaded app-cfg budget)
+           loaded))))
+
     ;; Returns (values agent budget).
     (define (build-configured-agent app-cfg)
       (unless (agent-app-config? app-cfg)
@@ -553,21 +577,15 @@
              (budget (make-agent-budget (app-config-budget-max-tokens app-cfg)
                                         #f
                                         (app-config-budget-max-steps app-cfg)))
-             (img-path (app-config-load-image app-cfg))
-             (ag (if (and (string? img-path) (> (string-length img-path) 0))
-                     (let* ((ekeys (app-config-explicit-keys app-cfg))
-                            (base-override (and (memq 'base-url ekeys)
-                                                (app-config-base-url app-cfg)))
-                            (loaded (agent-load-image img-path
-                                                      (app-config-api-key app-cfg)
-                                                      tools sched
-                                                      base-override)))
-                       (apply-explicit-overrides! loaded app-cfg))
-                     (make-agent oai
-                                 (app-config-system-prompt app-cfg)
-                                 tools
-                                 sched
-                                 (make-agent-memory)
-                                 (app-config-max-steps app-cfg)))))
-        (attach-configured-capabilities! ag app-cfg budget)
-        (values ag budget)))))
+             (img-path (app-config-load-image app-cfg)))
+        (if (and (string? img-path) (> (string-length img-path) 0))
+            (values (load-configured-agent-image img-path app-cfg budget tools sched)
+                    budget)
+            (let ((ag (make-agent oai
+                                  (app-config-system-prompt app-cfg)
+                                  tools
+                                  sched
+                                  (make-agent-memory)
+                                  (app-config-max-steps app-cfg))))
+              (attach-configured-capabilities! ag app-cfg budget)
+              (values ag budget)))))))

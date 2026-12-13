@@ -151,6 +151,7 @@
     load-agent-app-config
     parse-cli-args
     attach-configured-capabilities!
+    load-configured-agent-image
     build-configured-agent
 
     ;; Agent Client Protocol (ACP v1) server
