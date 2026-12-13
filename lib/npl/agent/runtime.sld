@@ -1,0 +1,481 @@
+;; (npl agent runtime) — Native NPL OpenAI-compatible Agent Harness.
+;;
+;; Combines:
+;;   - OpenAI /v1/chat/completions ReAct loop
+;;   - Concurrent virtual-thread tool execution & sub-agent orchestration
+;;   - Delimited-continuation (shift/reset) HITL interrupt & resume
+;;   - NPL-object-native session memory & persistent Code-Mode bindings
+;;   - Checkpoints, session forking, and portable cross-machine image dump/load
+(define-library (npl agent runtime)
+  (export make-agent agent?
+          agent-id agent-config agent-system-prompt
+          agent-messages agent-memory agent-tools agent-scheduler
+          agent-code-bindings agent-step-count agent-max-steps
+          agent-checkpoints
+          agent-register-tool! agent-add-message!
+          agent-interrupt? agent-interrupt-call-id
+          agent-interrupt-tool-name agent-interrupt-tool-args
+          agent-interrupt-resume
+          agent-run! agent-step!
+          agent-checkpoint! agent-restore-checkpoint! agent-fork
+          agent-snapshot-image agent-dump-image agent-dump-image-string
+          agent-load-image agent-load-image-string
+          agent-spawn-subagent
+          make-subagent-tool)
+  (import (scheme base)
+          (scheme case-lambda)
+          (scheme write)
+          (npl atomic)
+          (npl control shift-reset)
+          (npl json)
+          (npl agent memory)
+          (npl agent openai)
+          (npl agent tools)
+          (npl agent scheduler)
+          (npl agent image))
+  (begin
+    (define *next-agent-seq* (make-atomic-box 0))
+
+    (define (gen-agent-id)
+      (let loop ()
+        (let* ((old (atomic-box-ref *next-agent-seq* (memory-order acquire)))
+               (new (+ old 1))
+               (cur (atomic-box-compare-and-swap!
+                      *next-agent-seq* old new (memory-order acquire-release))))
+          (if (eqv? cur old)
+              (string-append "agent-" (number->string new))
+              (loop)))))
+
+    (define-record-type <agent-interrupt>
+      (make-agent-interrupt call-id tool-name tool-args resume)
+      agent-interrupt?
+      (call-id agent-interrupt-call-id)
+      (tool-name agent-interrupt-tool-name)
+      (tool-args agent-interrupt-tool-args)
+      (resume agent-interrupt-resume))
+
+    (define-record-type <agent>
+      (%make-agent id config system-prompt messages memory tools
+                   scheduler code-bindings-box step-count max-steps
+                   checkpoints)
+      agent?
+      (id agent-id)
+      (config agent-config agent-config-set!)
+      (system-prompt agent-system-prompt agent-system-prompt-set!)
+      (messages agent-messages agent-messages-set!)
+      (memory agent-memory)
+      (tools agent-tools)
+      (scheduler agent-scheduler)
+      (code-bindings-box agent-code-bindings-box)
+      (step-count agent-step-count agent-step-count-set!)
+      (max-steps agent-max-steps agent-max-steps-set!)
+      (checkpoints agent-checkpoints agent-checkpoints-set!))
+
+    (define (agent-code-bindings ag)
+      (vector-ref (agent-code-bindings-box ag) 0))
+
+    (define (agent-code-bindings-set! ag bindings)
+      (vector-set! (agent-code-bindings-box ag) 0 bindings))
+
+    (define make-agent
+      (case-lambda
+        ((config)
+         (make-agent config "You are a helpful NPL-native autonomous agent."
+                     (make-standard-tool-registry) (make-agent-scheduler)
+                     (make-agent-memory) 16))
+        ((config system-prompt)
+         (make-agent config system-prompt (make-standard-tool-registry)
+                     (make-agent-scheduler) (make-agent-memory) 16))
+        ((config system-prompt tools)
+         (make-agent config system-prompt tools (make-agent-scheduler)
+                     (make-agent-memory) 16))
+        ((config system-prompt tools scheduler)
+         (make-agent config system-prompt tools scheduler
+                     (make-agent-memory) 16))
+        ((config system-prompt tools scheduler memory)
+         (make-agent config system-prompt tools scheduler memory 16))
+        ((config system-prompt tools scheduler memory max-steps)
+         (unless (openai-config? config)
+           (error "make-agent: expected an openai-config" config))
+         (unless (string? system-prompt)
+           (error "make-agent: system-prompt must be a string" system-prompt))
+         (unless (tool-registry? tools)
+           (error "make-agent: expected a tool-registry" tools))
+         (unless (agent-scheduler? scheduler)
+           (error "make-agent: expected an agent-scheduler" scheduler))
+         (unless (agent-memory? memory)
+           (error "make-agent: expected an agent-memory" memory))
+         (unless (and (exact-integer? max-steps) (> max-steps 0))
+           (error "make-agent: max-steps must be a positive integer" max-steps))
+         (%make-agent (gen-agent-id) config system-prompt '() memory tools
+                      scheduler (vector '()) 0 max-steps '()))))
+
+    (define (agent-register-tool! ag t)
+      (tool-registry-register! (agent-tools ag) t)
+      ag)
+
+    (define (agent-add-message! ag msg)
+      (agent-messages-set! ag (append (agent-messages ag) (list msg)))
+      ag)
+
+    ;; ---- Internal Helpers ----
+
+    (define (format-exception exn)
+      (cond
+        ((error-object? exn)
+         (let ((irritants (error-object-irritants exn)))
+           (if (null? irritants)
+               (error-object-message exn)
+               (let ((out (open-output-string)))
+                 (write-string (error-object-message exn) out)
+                 (write-string ": " out)
+                 (write irritants out)
+                 (get-output-string out)))))
+        ((openai-error? exn)
+         (string-append "OpenAI error ("
+                        (number->string (openai-error-status exn))
+                        "): "
+                        (openai-error-message exn)))
+        ((string? exn) exn)
+        (else
+         (let ((out (open-output-string)))
+           (write exn out)
+           (get-output-string out)))))
+
+    (define (build-request-messages ag)
+      (let* ((mem-ctx (memory->context-string (agent-memory ag)))
+             (sys-text (if (string=? mem-ctx "")
+                           (agent-system-prompt ag)
+                           (string-append (agent-system-prompt ag)
+                                          "\n\n" mem-ctx))))
+        (cons (make-system-message sys-text) (agent-messages ag))))
+
+    (define (make-agent-tool-ctx ag)
+      (make-tool-context
+        (agent-memory ag)
+        (agent-code-bindings-box ag)
+        (agent-scheduler ag)
+        (lambda (prompt)
+          (task-join (agent-spawn-subagent ag prompt)))))
+
+    (define (invoke-tool-safely t args ctx)
+      (guard (exn (else
+                    (json->string
+                      (list (cons 'error (format-exception exn))))))
+        (let ((res ((tool-handler t) (or args '()) ctx)))
+          (if (string? res)
+              res
+              (let ((out (open-output-string)))
+                (write res out)
+                (get-output-string out))))))
+
+    (define (any-requires-approval? ag tool-calls)
+      (let loop ((xs tool-calls))
+        (cond
+          ((null? xs) #f)
+          (else
+           (let ((t (tool-registry-ref (agent-tools ag)
+                                       (openai-tool-call-name (car xs)))))
+             (if (and t (tool-requires-approval? t))
+                 #t
+                 (loop (cdr xs))))))))
+
+    (define (execute-single-tool-with-hitl ag tc ctx)
+      (let* ((cid (openai-tool-call-id tc))
+             (name (openai-tool-call-name tc))
+             (args (openai-tool-call-arguments tc))
+             (t (tool-registry-ref (agent-tools ag) name)))
+        (cond
+          ((not t)
+           (make-tool-message cid name
+             (json->string (list (cons 'error (string-append "unknown tool: " name))))))
+          ((tool-requires-approval? t)
+           (let ((decision
+                   (shift k
+                     (make-agent-interrupt
+                       cid name args
+                       (lambda (dec) (reset (k dec)))))))
+             (cond
+               ((eq? decision 'approve)
+                (make-tool-message cid name (invoke-tool-safely t args ctx)))
+               ((eq? decision 'deny)
+                (make-tool-message cid name
+                  (json->string (list (cons 'denied #t)
+                                      (cons 'reason "denied by operator")))))
+               ((and (pair? decision) (eq? (car decision) 'override))
+                (make-tool-message cid name
+                  (if (string? (cdr decision))
+                      (cdr decision)
+                      (json->string (cdr decision)))))
+               (else
+                (error "agent-interrupt-resume: expected 'approve, 'deny, or '(override . value)"
+                       decision)))))
+          (else
+           (make-tool-message cid name (invoke-tool-safely t args ctx))))))
+
+    (define (execute-tool-calls! ag tool-calls)
+      (let ((ctx (make-agent-tool-ctx ag)))
+        (if (or (<= (length tool-calls) 1)
+                (any-requires-approval? ag tool-calls))
+            ;; Sequential in the agent's own continuation so shift/reset works.
+            (for-each
+              (lambda (tc)
+                (let ((msg (execute-single-tool-with-hitl ag tc ctx)))
+                  (agent-add-message! ag msg)))
+              tool-calls)
+            ;; Multiple non-HITL tool calls run concurrently on virtual threads.
+            (let* ((thunks
+                     (map (lambda (tc)
+                            (cons (openai-tool-call-id tc)
+                                  (lambda ()
+                                    (let* ((name (openai-tool-call-name tc))
+                                           (t (tool-registry-ref (agent-tools ag) name)))
+                                      (if t
+                                          (invoke-tool-safely t (openai-tool-call-arguments tc) ctx)
+                                          (json->string
+                                            (list (cons 'error
+                                                        (string-append "unknown tool: " name)))))))))
+                          tool-calls))
+                   (results (scheduler-run-tools (agent-scheduler ag) thunks)))
+              (for-each
+                (lambda (tc res-entry)
+                  (let* ((outcome (cdr res-entry))
+                         (body (if (eq? (car outcome) 'ok)
+                                   (cdr outcome)
+                                   (json->string
+                                     (list (cons 'error (format-exception (cdr outcome))))))))
+                    (agent-add-message! ag
+                      (make-tool-message (openai-tool-call-id tc)
+                                         (openai-tool-call-name tc)
+                                         body))))
+                tool-calls results)))))
+
+    ;; ---- Single Step & ReAct Loop ----
+
+    ;; Runs one LLM turn (+ any resulting tool executions).
+    ;; Returns (values 'done content) or (values 'continue #f).
+    (define (agent-step! ag)
+      (unless (agent? ag)
+        (error "agent-step!: expected an agent" ag))
+      (let* ((msgs (build-request-messages ag))
+             (schemas (tool-registry->openai-schemas (agent-tools ag)))
+             (resp (openai-chat-completion (agent-config ag) msgs schemas))
+             (content (openai-response-content resp))
+             (tcs (openai-response-tool-calls resp)))
+        (agent-step-count-set! ag (+ (agent-step-count ag) 1))
+        (agent-add-message! ag (make-assistant-message content tcs))
+        (if (null? tcs)
+            (values 'done (or content ""))
+            (begin
+              (execute-tool-calls! ag tcs)
+              (values 'continue #f)))))
+
+    ;; Runs the agent on `user-prompt` (or continues from existing messages if
+    ;; `user-prompt` is #f). Wrapped in `reset` so HITL tools can suspend via
+    ;; `shift` and return an <agent-interrupt>.
+    (define agent-run!
+      (case-lambda
+        ((ag) (agent-run! ag #f))
+        ((ag user-prompt)
+         (unless (agent? ag)
+           (error "agent-run!: expected an agent" ag))
+         (when (string? user-prompt)
+           (agent-add-message! ag (make-user-message user-prompt)))
+         (reset
+           (let loop ((turns 0))
+             (when (>= turns (agent-max-steps ag))
+               (error "agent-run!: exceeded max-steps" (agent-max-steps ag)))
+             (call-with-values
+               (lambda () (agent-step! ag))
+               (lambda (status result)
+                 (if (eq? status 'done)
+                     result
+                     (loop (+ turns 1))))))))))
+
+    ;; ---- Checkpointing, Forking, and Portable Image Migration ----
+
+    (define (config->image-alist cfg)
+      ;; Secret-safe: never serialize api-key into an image.
+      (list (cons 'base-url (openai-config-base-url cfg))
+            (cons 'api-key #f)
+            (cons 'model (openai-config-model cfg))
+            (cons 'temperature (openai-config-temperature cfg))
+            (cons 'max-tokens (openai-config-max-tokens cfg))
+            (cons 'extra-headers (openai-config-extra-headers cfg))))
+
+    (define (image-alist->config alist api-key-override base-url-override)
+      (define (ref k def)
+        (let ((p (assq k alist))) (if p (cdr p) def)))
+      (make-openai-config
+        (or base-url-override (ref 'base-url "https://api.openai.com/v1"))
+        api-key-override
+        (ref 'model "gpt-4o-mini")
+        (ref 'temperature #f)
+        (ref 'max-tokens #f)
+        (ref 'extra-headers '())))
+
+    (define (deep-copy-datum x)
+      (cond
+        ((pair? x) (cons (deep-copy-datum (car x)) (deep-copy-datum (cdr x))))
+        ((vector? x)
+         (let* ((n (vector-length x))
+                (v (make-vector n)))
+           (let loop ((i 0))
+             (if (= i n)
+                 v
+                 (begin
+                   (vector-set! v i (deep-copy-datum (vector-ref x i)))
+                   (loop (+ i 1)))))))
+        ((bytevector? x) (bytevector-copy x))
+        ((string? x) (string-copy x))
+        (else x)))
+
+    (define (agent-snapshot-image ag)
+      (unless (agent? ag)
+        (error "agent-snapshot-image: expected an agent" ag))
+      (make-agent-image-datum
+        (agent-id ag)
+        (config->image-alist (agent-config ag))
+        (agent-system-prompt ag)
+        (deep-copy-datum (agent-messages ag))
+        (memory->alist (agent-memory ag))
+        (deep-copy-datum (agent-code-bindings ag))
+        (agent-step-count ag)
+        (agent-max-steps ag)
+        (deep-copy-datum (agent-checkpoints ag))
+        (tool-registry-names (agent-tools ag))))
+
+    (define (agent-dump-image-string ag)
+      (agent-image->string (agent-snapshot-image ag)))
+
+    (define (agent-dump-image ag path)
+      (agent-image-dump-file (agent-snapshot-image ag) path))
+
+    (define (rehydrate-agent img api-key tools scheduler base-url-override)
+      (let* ((cfg-alist (agent-image-ref img 'config '()))
+             (cfg (image-alist->config cfg-alist api-key base-url-override))
+             (sys (agent-image-ref img 'system-prompt ""))
+             (msgs (deep-copy-datum (agent-image-ref img 'messages '())))
+             (mem (make-agent-memory))
+             (code-b (deep-copy-datum (agent-image-ref img 'code-bindings '())))
+             (steps (agent-image-ref img 'step-count 0))
+             (max-s (agent-image-ref img 'max-steps 16))
+             (ckpts (deep-copy-datum (agent-image-ref img 'checkpoints '())))
+             (aid (agent-image-ref img 'agent-id (gen-agent-id))))
+        (memory-load-alist! mem (agent-image-ref img 'memory '()))
+        (%make-agent aid cfg sys msgs mem tools scheduler
+                     (vector code-b) steps max-s ckpts)))
+
+    (define agent-load-image-string
+      (case-lambda
+        ((img-str api-key)
+         (agent-load-image-string img-str api-key (make-standard-tool-registry)
+                                  (make-agent-scheduler) #f))
+        ((img-str api-key tools)
+         (agent-load-image-string img-str api-key tools (make-agent-scheduler) #f))
+        ((img-str api-key tools scheduler)
+         (agent-load-image-string img-str api-key tools scheduler #f))
+        ((img-str api-key tools scheduler base-url-override)
+         (rehydrate-agent (string->agent-image img-str)
+                          api-key tools scheduler base-url-override))))
+
+    (define agent-load-image
+      (case-lambda
+        ((path api-key)
+         (agent-load-image path api-key (make-standard-tool-registry)
+                           (make-agent-scheduler) #f))
+        ((path api-key tools)
+         (agent-load-image path api-key tools (make-agent-scheduler) #f))
+        ((path api-key tools scheduler)
+         (agent-load-image path api-key tools scheduler #f))
+        ((path api-key tools scheduler base-url-override)
+         (rehydrate-agent (agent-image-load-file path)
+                          api-key tools scheduler base-url-override))))
+
+    (define (agent-checkpoint! ag name)
+      (unless (agent? ag)
+        (error "agent-checkpoint!: expected an agent" ag))
+      (let* ((key (if (symbol? name) name (string->symbol name)))
+             (snap (make-agent-image-datum
+                     (agent-id ag)
+                     (config->image-alist (agent-config ag))
+                     (agent-system-prompt ag)
+                     (deep-copy-datum (agent-messages ag))
+                     (memory->alist (agent-memory ag))
+                     (deep-copy-datum (agent-code-bindings ag))
+                     (agent-step-count ag)
+                     (agent-max-steps ag)
+                     '()
+                     (tool-registry-names (agent-tools ag))))
+             (prev (let loop ((xs (agent-checkpoints ag)) (acc '()))
+                     (cond
+                       ((null? xs) (reverse acc))
+                       ((eq? (caar xs) key) (loop (cdr xs) acc))
+                       (else (loop (cdr xs) (cons (car xs) acc)))))))
+        (agent-checkpoints-set! ag (cons (cons key snap) prev))
+        key))
+
+    (define (agent-restore-checkpoint! ag name)
+      (unless (agent? ag)
+        (error "agent-restore-checkpoint!: expected an agent" ag))
+      (let* ((key (if (symbol? name) name (string->symbol name)))
+             (entry (assq key (agent-checkpoints ag))))
+        (unless entry
+          (error "agent-restore-checkpoint!: checkpoint not found" name))
+        (let ((snap (cdr entry)))
+          (agent-system-prompt-set! ag (agent-image-ref snap 'system-prompt ""))
+          (agent-messages-set! ag (deep-copy-datum (agent-image-ref snap 'messages '())))
+          (memory-load-alist! (agent-memory ag) (agent-image-ref snap 'memory '()))
+          (agent-code-bindings-set! ag (deep-copy-datum (agent-image-ref snap 'code-bindings '())))
+          (agent-step-count-set! ag (agent-image-ref snap 'step-count 0))
+          ag)))
+
+    (define (agent-fork ag)
+      (unless (agent? ag)
+        (error "agent-fork: expected an agent" ag))
+      (let ((child-tools (make-tool-registry)))
+        (for-each (lambda (t) (tool-registry-register! child-tools t))
+                  (tool-registry-all (agent-tools ag)))
+        (%make-agent
+          (gen-agent-id)
+          (agent-config ag)
+          (agent-system-prompt ag)
+          (deep-copy-datum (agent-messages ag))
+          (agent-memory-copy (agent-memory ag))
+          child-tools
+          (agent-scheduler ag)
+          (vector (deep-copy-datum (agent-code-bindings ag)))
+          (agent-step-count ag)
+          (agent-max-steps ag)
+          (deep-copy-datum (agent-checkpoints ag)))))
+
+    ;; ---- Sub-Agent Orchestration ----
+
+    (define agent-spawn-subagent
+      (case-lambda
+        ((parent prompt)
+         (agent-spawn-subagent parent prompt (agent-system-prompt parent)))
+        ((parent prompt sub-system-prompt)
+         (let ((child (agent-fork parent)))
+           (agent-system-prompt-set! child sub-system-prompt)
+           (agent-messages-set! child '())
+           (agent-step-count-set! child 0)
+           (scheduler-spawn (agent-scheduler parent)
+             (string-append "subagent:" (agent-id child))
+             (lambda () (agent-run! child prompt)))))))
+
+    (define (make-subagent-tool)
+      (make-tool
+        "spawn_subagent"
+        "Spawn an isolated child agent on a virtual thread with a snapshot of current NPL object memory and wait for its final response."
+        (list (cons 'type "object")
+              (cons 'properties
+                    (list (cons 'prompt
+                                (list (cons 'type "string")
+                                      (cons 'description "Task instruction for the sub-agent.")))))
+              (cons 'required (vector "prompt")))
+        (lambda (args ctx)
+          (let ((prompt (let ((p (assq 'prompt args))) (and p (cdr p)))))
+            (unless (and (string? prompt) (> (string-length prompt) 0))
+              (error "spawn_subagent: prompt must be a non-empty string"))
+            ((tool-context-spawn-subagent ctx) prompt)))))))

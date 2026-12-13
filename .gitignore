@@ -1,0 +1,12 @@
+.npl/
+build/
+*.nplimg
+*.nplm
+*.o
+*.ssa
+.DS_Store
+*.lib
+*.dylib
+*.so
+*.dll
+*.a

@@ -1,0 +1,16 @@
+(package
+  (schema-version 3)
+  (name npl-agent)
+  (version "0.1.0")
+  (libraries
+    ((npl agent) "lib/npl/agent.sld")
+    ((npl agent openai) "lib/npl/agent/openai.sld")
+    ((npl agent memory) "lib/npl/agent/memory.sld")
+    ((npl agent tools) "lib/npl/agent/tools.sld")
+    ((npl agent scheduler) "lib/npl/agent/scheduler.sld")
+    ((npl agent image) "lib/npl/agent/image.sld")
+    ((npl agent runtime) "lib/npl/agent/runtime.sld"))
+  (tools
+    (agent-demo "examples/agent-demo.scm"))
+  (tests
+    "tests/unit/agent-test.scm"))
