@@ -232,6 +232,52 @@
                        (make-http-response 200 '(("Content-Type" . "application/json"))
                          (make-openai-ok-no-usage-json "done-big" '())))
 
+                      ;; Scenario 8: Multi-agent mailbox IPC (peer send_message / recv_message)
+                      ((and (string=? last-role "user")
+                            (string-contains? last-content "PEER_SEND:"))
+                       (let ((target (substring last-content 10 (string-length last-content))))
+                         (make-http-response 200 '(("Content-Type" . "application/json"))
+                           (make-openai-ok-json #f
+                             (list (make-mock-tool-call "ipc_s1" "send_message"
+                                     (list (cons 'to target)
+                                           (cons 'payload "ping-42")
+                                           (cons 'topic "sync"))))))))
+                      ((and (string=? last-role "tool")
+                            (string=? (jref last-msg 'tool_call_id "") "ipc_s1"))
+                       (make-http-response 200 '(("Content-Type" . "application/json"))
+                         (make-openai-ok-json #f
+                           (list (make-mock-tool-call "ipc_r1" "recv_message"
+                                   (list (cons 'timeout_ms 5000)))))))
+                      ((and (string=? last-role "tool")
+                            (string=? (jref last-msg 'tool_call_id "") "ipc_r1"))
+                       (make-http-response 200 '(("Content-Type" . "application/json"))
+                         (make-openai-ok-json
+                           (if (string-contains? last-content "pong-42")
+                               "initiator-got:pong-42"
+                               (string-append "initiator-bad:" last-content))
+                           '())))
+                      ((and (string=? last-role "user")
+                            (string-contains? last-content "PEER_ECHO_LOOP"))
+                       (make-http-response 200 '(("Content-Type" . "application/json"))
+                         (make-openai-ok-json #f
+                           (list (make-mock-tool-call "ipc_r2" "recv_message"
+                                   (list (cons 'timeout_ms 5000)))))))
+                      ((and (string=? last-role "tool")
+                            (string=? (jref last-msg 'tool_call_id "") "ipc_r2"))
+                       (let* ((parsed (string->json last-content))
+                              (m (jref parsed 'message '()))
+                              (sender (jref m 'from "")))
+                         (make-http-response 200 '(("Content-Type" . "application/json"))
+                           (make-openai-ok-json #f
+                             (list (make-mock-tool-call "ipc_s2" "send_message"
+                                     (list (cons 'to sender)
+                                           (cons 'payload "pong-42")
+                                           (cons 'topic "reply"))))))))
+                      ((and (string=? last-role "tool")
+                            (string=? (jref last-msg 'tool_call_id "") "ipc_s2"))
+                       (make-http-response 200 '(("Content-Type" . "application/json"))
+                         (make-openai-ok-json "responder-done" '())))
+
                       (else
                        (make-http-response 200 '(("Content-Type" . "application/json"))
                          (make-openai-ok-json (string-append "echo:" last-content) '()))))))))))
@@ -425,7 +471,40 @@
                             (memory-get (agent-memory ag3) 'blob)
                             (memory-get (agent-memory ag3) 'tags)
                             final-ans)))))
-              (lambda () (delete-directory* tmp))))))
+              (lambda () (delete-directory* tmp)))))
+
+        (test-equal "e2e-multi-agent-mailbox-ipc"
+          (list "initiator-got:pong-42" "responder-done" #t #t #t)
+          (let* ((cfg (make-openai-config base-url "test-secret-key" "mock-gpt"))
+                 (parent (agent-use! (make-agent cfg "Parent bus host.") (with-agent-messaging)))
+                 (worker-a (agent-fork parent))
+                 (worker-b (agent-fork parent))
+                 (t-b (scheduler-spawn (agent-scheduler parent) "worker-b"
+                        (lambda () (agent-run! worker-b "PEER_ECHO_LOOP"))))
+                 (t-a (scheduler-spawn (agent-scheduler parent) "worker-a"
+                        (lambda ()
+                          (agent-run! worker-a (string-append "PEER_SEND:" (agent-id worker-b))))))
+                 (ans-a (task-join t-a))
+                 (ans-b (task-join t-b))
+                 ;; Unread mailbox hint appears in tail <runtime_context>, keeping Message 0 immutable
+                 (_ (agent-send-message! worker-a (agent-id parent) "unread-alert" "ops"))
+                 (_ (agent-add-message! parent (make-user-message "check status")))
+                 (req-msgs (agent-build-request-messages parent))
+                 (sys-clean? (not (string-contains? (message-content (car req-msgs)) "Mailbox (")))
+                 (tail-has-hint? (string-contains? (message-content (car (reverse req-msgs)))
+                                                   "1 unread message(s)"))
+                 ;; Cancelling a blocked agent-recv-message! raises <agent-cancelled-error>
+                 (waiter (agent-fork parent))
+                 (canceller (scheduler-spawn (agent-scheduler parent) "cancel-waiter"
+                              (lambda ()
+                                (virtual-thread-sleep! 0.02)
+                                (agent-cancel! waiter))))
+                 (recv-cancelled?
+                   (guard (exn ((agent-cancelled-error? exn) #t))
+                     (agent-recv-message! waiter 2.0)
+                     #f)))
+            (task-join canceller)
+            (list ans-a ans-b sys-clean? tail-has-hint? recv-cancelled?))))
       (lambda () (http-server-stop srv)))))
 
 (test-end "npl-agent-runtime-e2e")

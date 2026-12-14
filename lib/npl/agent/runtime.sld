@@ -12,7 +12,7 @@
   (export make-agent agent?
           agent-id agent-config agent-set-config! agent-system-prompt
           agent-messages agent-set-messages!
-          agent-memory agent-tools agent-scheduler
+          agent-memory agent-tools agent-scheduler agent-bus
           agent-code-bindings agent-step-count agent-max-steps agent-set-max-steps!
           agent-checkpoints agent-last-response
           agent-extensions agent-use!
@@ -30,12 +30,18 @@
           agent-snapshot-image agent-dump-image agent-dump-image-string
           agent-load-image agent-load-image-string
           agent-spawn-subagent
-          make-subagent-tool)
+          make-subagent-tool
+          agent-peers
+          agent-send-message! agent-broadcast-message!
+          agent-try-recv-message! agent-recv-message!
+          make-messaging-tools with-agent-messaging)
   (import (scheme base)
           (scheme case-lambda)
+          (scheme time)
           (scheme write)
           (npl atomic)
           (npl control shift-reset)
+          (npl thread virtual)
           (npl json)
           (npl agent memory)
           (npl agent openai)
@@ -112,7 +118,7 @@
 
     (define-record-type <agent>
       (%make-agent id config system-prompt messages memory tools
-                   scheduler code-bindings-box step-count max-steps
+                   scheduler bus code-bindings-box step-count max-steps
                    checkpoints extensions llm-hooks last-response
                    cancelled-box parent-cancel-fn)
       agent?
@@ -123,6 +129,7 @@
       (memory agent-memory)
       (tools agent-tools)
       (scheduler agent-scheduler)
+      (bus agent-bus)
       (code-bindings-box agent-code-bindings-box)
       (step-count agent-step-count agent-step-count-set!)
       (max-steps agent-max-steps agent-max-steps-set!)
@@ -214,9 +221,12 @@
            (error "make-agent: expected an agent-memory" memory))
          (unless (and (exact-integer? max-steps) (> max-steps 0))
            (error "make-agent: max-steps must be a positive integer" max-steps))
-         (%make-agent (gen-agent-id) config system-prompt '() memory tools
-                      scheduler (vector '()) 0 max-steps '() '() '() #f
-                      (make-atomic-box #f) #f))))
+         (let ((aid (gen-agent-id))
+               (bus (make-agent-bus)))
+           (bus-register! bus aid)
+           (%make-agent aid config system-prompt '() memory tools
+                        scheduler bus (vector '()) 0 max-steps '() '() '() #f
+                        (make-atomic-box #f) #f)))))
 
     (define (agent-use! ag ext)
       (unless (agent? ag)
@@ -434,7 +444,10 @@
         (agent-code-bindings-box ag)
         (agent-scheduler ag)
         (lambda (prompt)
-          (task-join (agent-spawn-subagent ag prompt)))))
+          (task-join (agent-spawn-subagent ag prompt)))
+        (agent-id ag)
+        (agent-bus ag)
+        (lambda () (agent-cancelled? ag))))
 
     (define (record-cancelled-tool-calls! ag tcs)
       (let ((cancel-json (json->string (list (cons 'cancelled #t)
@@ -455,11 +468,13 @@
         (run-before-tool-hooks! ag call-id name args)
         (call-with-values
           (lambda ()
-            (guard (exn (else
-                          (values
-                            (json->string
-                              (list (cons 'error (format-exception exn))))
-                            #f)))
+            (guard (exn
+                     ((agent-cancelled-error? exn) (raise exn))
+                     (else
+                       (values
+                         (json->string
+                           (list (cons 'error (format-exception exn))))
+                         #f)))
               (let ((res ((tool-handler t) (or args '()) ctx)))
                 (values
                   (if (string? res)
@@ -706,10 +721,12 @@
              (max-s (agent-image-ref img 'max-steps 16))
              (ckpts (deep-copy-datum (agent-image-ref img 'checkpoints '())))
              (aid (agent-image-ref img 'agent-id (gen-agent-id))))
-        (memory-load-alist! mem (agent-image-ref img 'memory '()))
-        (%make-agent aid cfg sys msgs mem tools scheduler
-                     (vector code-b) steps max-s ckpts '() '() #f
-                     (make-atomic-box #f) #f)))
+        (let ((bus (make-agent-bus)))
+          (memory-load-alist! mem (agent-image-ref img 'memory '()))
+          (bus-register! bus aid)
+          (%make-agent aid cfg sys msgs mem tools scheduler bus
+                       (vector code-b) steps max-s ckpts '() '() #f
+                       (make-atomic-box #f) #f))))
 
     (define agent-load-image-string
       (case-lambda
@@ -781,23 +798,27 @@
       (let ((child-tools (make-tool-registry)))
         (for-each (lambda (t) (tool-registry-register! child-tools t))
                   (tool-registry-all (agent-tools ag)))
-        (%make-agent
-          (gen-agent-id)
-          (agent-config ag)
-          (agent-system-prompt ag)
-          (deep-copy-datum (agent-messages ag))
-          (agent-memory-copy (agent-memory ag))
-          child-tools
-          (agent-scheduler ag)
-          (vector (deep-copy-datum (agent-code-bindings ag)))
-          (agent-step-count ag)
-          (agent-max-steps ag)
-          (deep-copy-datum (agent-checkpoints ag))
-          (list-copy (agent-extensions ag))
-          (list-copy (agent-llm-hooks ag))
-          #f
-          (make-atomic-box #f)
-          (lambda () (agent-cancelled? ag)))))
+        (let ((cid (gen-agent-id))
+              (shared-bus (agent-bus ag)))
+          (bus-register! shared-bus cid)
+          (%make-agent
+            cid
+            (agent-config ag)
+            (agent-system-prompt ag)
+            (deep-copy-datum (agent-messages ag))
+            (agent-memory-copy (agent-memory ag))
+            child-tools
+            (agent-scheduler ag)
+            shared-bus
+            (vector (deep-copy-datum (agent-code-bindings ag)))
+            (agent-step-count ag)
+            (agent-max-steps ag)
+            (deep-copy-datum (agent-checkpoints ag))
+            (list-copy (agent-extensions ag))
+            (list-copy (agent-llm-hooks ag))
+            #f
+            (make-atomic-box #f)
+            (lambda () (agent-cancelled? ag))))))
 
     ;; ---- Sub-Agent Orchestration ----
 
@@ -812,7 +833,11 @@
            (agent-step-count-set! child 0)
            (scheduler-spawn (agent-scheduler parent)
              (string-append "subagent:" (agent-id child))
-             (lambda () (agent-run! child prompt)))))))
+             (lambda ()
+               (dynamic-wind
+                 (lambda () (values))
+                 (lambda () (agent-run! child prompt))
+                 (lambda () (bus-unregister! (agent-bus child) (agent-id child))))))))))
 
     (define (make-subagent-tool)
       (make-tool
@@ -828,4 +853,181 @@
           (let ((prompt (let ((p (assq 'prompt args))) (and p (cdr p)))))
             (unless (and (string? prompt) (> (string-length prompt) 0))
               (error "spawn_subagent: prompt must be a non-empty string"))
-            ((tool-context-spawn-subagent ctx) prompt)))))))
+            ((tool-context-spawn-subagent ctx) prompt)))))
+    ;; ---- Inter-Agent Mailbox Messaging (Actor IPC) ----
+
+    (define (agent-peers ag)
+      (unless (agent? ag)
+        (error "agent-peers: expected an agent" ag))
+      (let ((self (agent-id ag)))
+        (let loop ((xs (bus-agents (agent-bus ag))) (acc '()))
+          (cond
+            ((null? xs) (reverse acc))
+            ((string=? (car xs) self) (loop (cdr xs) acc))
+            (else (loop (cdr xs) (cons (car xs) acc)))))))
+
+    (define agent-send-message!
+      (case-lambda
+        ((ag to-id payload)
+         (agent-send-message! ag to-id payload #f #f))
+        ((ag to-id payload topic)
+         (agent-send-message! ag to-id payload topic #f))
+        ((ag to-id payload topic timeout-sec)
+         (unless (agent? ag)
+           (error "agent-send-message!: expected an agent" ag))
+         (bus-send! (agent-bus ag) (agent-id ag) to-id payload topic timeout-sec))))
+
+    (define agent-broadcast-message!
+      (case-lambda
+        ((ag payload) (agent-broadcast-message! ag payload #f))
+        ((ag payload topic)
+         (unless (agent? ag)
+           (error "agent-broadcast-message!: expected an agent" ag))
+         (bus-broadcast! (agent-bus ag) (agent-id ag) payload topic))))
+
+    (define (agent-try-recv-message! ag)
+      (unless (agent? ag)
+        (error "agent-try-recv-message!: expected an agent" ag))
+      (bus-try-recv! (agent-bus ag) (agent-id ag)))
+
+    (define agent-recv-message!
+      (case-lambda
+        ((ag) (agent-recv-message! ag #f))
+        ((ag timeout-sec)
+         (unless (agent? ag)
+           (error "agent-recv-message!: expected an agent" ag))
+         (let ((deadline (and (number? timeout-sec)
+                              (+ (current-second) timeout-sec))))
+           (let loop ()
+             (check-cancelled! ag)
+             (let ((env (bus-try-recv! (agent-bus ag) (agent-id ag))))
+               (cond
+                 (env env)
+                 ((and deadline (>= (current-second) deadline)) #f)
+                 (else
+                  (virtual-thread-sleep! 0.001)
+                  (loop)))))))))
+
+    (define (payload->json-value v)
+      (cond
+        ((or (string? v) (number? v) (boolean? v)) v)
+        ((eq? v 'null) 'null)
+        (else
+         (let ((out (open-output-string)))
+           (write v out)
+           (get-output-string out)))))
+
+    (define (envelope->json-alist env)
+      (list (cons 'from (envelope-from env))
+            (cons 'to (envelope-to env))
+            (cons 'topic (or (envelope-topic env) 'null))
+            (cons 'payload (payload->json-value (envelope-payload env)))
+            (cons 'timestamp (envelope-timestamp env))))
+
+    (define (make-messaging-tools)
+      (list
+        (make-tool
+          "send_message"
+          "Send a message to another active agent on the shared mailbox bus (use to='*' to broadcast to all peers)."
+          (list (cons 'type "object")
+                (cons 'properties
+                      (list (cons 'to
+                                  (list (cons 'type "string")
+                                        (cons 'description "Recipient agent ID, or '*' to broadcast.")))
+                            (cons 'payload
+                                  (list (cons 'type "string")
+                                        (cons 'description "Message content to deliver.")))
+                            (cons 'topic
+                                  (list (cons 'type "string")
+                                        (cons 'description "Optional topic tag.")))))
+                (cons 'required (vector "to" "payload")))
+          (lambda (args ctx)
+            (let ((bus (tool-context-bus ctx))
+                  (self (tool-context-agent-id ctx))
+                  (to (let ((p (assq 'to args))) (and p (cdr p))))
+                  (payload (let ((p (assq 'payload args))) (and p (cdr p))))
+                  (topic (let ((p (assq 'topic args))) (and p (cdr p)))))
+              (unless (and bus self)
+                (error "send_message: agent bus not available in tool context"))
+              (unless (and (string? to) (> (string-length to) 0))
+                (error "send_message: to must be a non-empty string"))
+              (if (string=? to "*")
+                  (let ((n (bus-broadcast! bus self payload topic)))
+                    (json->string (list (cons 'broadcast #t) (cons 'delivered n))))
+                  (let ((ok? (bus-send! bus self to payload topic 5.0)))
+                    (json->string (list (cons 'sent ok?) (cons 'to to))))))))
+        (make-tool
+          "recv_message"
+          "Receive the next message from this agent's mailbox. Non-blocking by default; pass timeout_ms (up to 30000) to wait cooperatively."
+          (list (cons 'type "object")
+                (cons 'properties
+                      (list (cons 'timeout_ms
+                                  (list (cons 'type "integer")
+                                        (cons 'description "Optional wait timeout in milliseconds (0 = non-blocking, max 30000)."))))))
+          (lambda (args ctx)
+            (let* ((bus (tool-context-bus ctx))
+                   (self (tool-context-agent-id ctx))
+                   (raw-ms (let ((p (assq 'timeout_ms args))) (and p (cdr p))))
+                   (ms (if (and (number? raw-ms) (> raw-ms 0))
+                           (min 30000 raw-ms)
+                           0)))
+              (unless (and bus self)
+                (error "recv_message: agent bus not available in tool context"))
+              (if (= ms 0)
+                  (let ((env (bus-try-recv! bus self)))
+                    (if env
+                        (json->string (list (cons 'received #t)
+                                            (cons 'message (envelope->json-alist env))))
+                        (json->string (list (cons 'received #f)))))
+                  (let ((deadline (+ (current-second) (/ ms 1000.0))))
+                    (let loop ()
+                      (when (tool-context-cancelled? ctx)
+                        (raise (make-agent-cancelled-error self)))
+                      (let ((env (bus-try-recv! bus self)))
+                        (cond
+                          (env
+                           (json->string (list (cons 'received #t)
+                                               (cons 'message (envelope->json-alist env)))))
+                          ((>= (current-second) deadline)
+                           (json->string (list (cons 'received #f) (cons 'timeout #t))))
+                          (else
+                           (virtual-thread-sleep! 0.001)
+                           (loop))))))))))
+        (make-tool
+          "list_agents"
+          "List this agent's own ID and all peer agent IDs currently registered on the shared mailbox bus."
+          (list (cons 'type "object")
+                (cons 'properties '()))
+          (lambda (_args ctx)
+            (let ((bus (tool-context-bus ctx))
+                  (self (tool-context-agent-id ctx)))
+              (unless (and bus self)
+                (error "list_agents: agent bus not available in tool context"))
+              (let ((peers (let loop ((xs (bus-agents bus)) (acc '()))
+                             (cond
+                               ((null? xs) (reverse acc))
+                               ((string=? (car xs) self) (loop (cdr xs) acc))
+                               (else (loop (cdr xs) (cons (car xs) acc)))))))
+                (json->string (list (cons 'self self)
+                                    (cons 'peers (list->vector peers))
+                                    (cons 'pending (bus-pending-count bus self))))))))))
+
+    ;; Composable extension: registers send_message / recv_message / list_agents
+    ;; and surfaces pending mailbox count via tail-injected dynamic context
+    ;; (preserving Message 0 prompt-cache stability).
+    (define (with-agent-messaging)
+      (make-agent-extension
+        "agent-messaging"
+        (lambda (ag)
+          (for-each (lambda (t) (agent-register-tool! ag t))
+                    (make-messaging-tools)))
+        #f
+        (lambda (ag)
+          (let ((n (bus-pending-count (agent-bus ag) (agent-id ag))))
+            (if (> n 0)
+                (string-append "Mailbox (" (agent-id ag) "): "
+                               (number->string n)
+                               " unread message(s). Call recv_message to read them.")
+                "")))
+        #f #f #f #f))
+))

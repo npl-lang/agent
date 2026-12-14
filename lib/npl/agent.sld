@@ -62,6 +62,7 @@
     tool-context-memory tool-context-code-bindings
     tool-context-code-bindings-set! tool-context-scheduler
     tool-context-spawn-subagent
+    tool-context-agent-id tool-context-bus tool-context-cancelled?
     npl-code-eval
     code-bindings->context-string
     make-npl-eval-tool
@@ -76,6 +77,19 @@
     task-join task-result task-error
     scheduler-spawn scheduler-map scheduler-race
     scheduler-run-tools
+    make-channel channel?
+    channel-capacity channel-length channel-closed?
+    channel-close!
+    channel-try-send! channel-send!
+    channel-try-recv! channel-recv!
+    make-agent-envelope agent-envelope?
+    envelope-from envelope-to envelope-topic
+    envelope-payload envelope-timestamp
+    make-agent-bus agent-bus?
+    bus-register! bus-unregister! bus-agents
+    bus-pending-count
+    bus-send! bus-broadcast!
+    bus-try-recv! bus-recv!
 
     ;; Session image codec
     IMAGE-FORMAT-VERSION
@@ -88,7 +102,7 @@
     make-agent agent?
     agent-id agent-config agent-set-config! agent-system-prompt
     agent-messages agent-set-messages!
-    agent-memory agent-tools agent-scheduler
+    agent-memory agent-tools agent-scheduler agent-bus
     agent-code-bindings agent-step-count agent-max-steps agent-set-max-steps!
     agent-checkpoints agent-last-response
     agent-extensions agent-use!
@@ -107,6 +121,10 @@
     agent-load-image agent-load-image-string
     agent-spawn-subagent
     make-subagent-tool
+    agent-peers
+    agent-send-message! agent-broadcast-message!
+    agent-try-recv-message! agent-recv-message!
+    make-messaging-tools with-agent-messaging
 
     ;; Budget & token accounting
     make-agent-budget agent-budget?

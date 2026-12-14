@@ -255,5 +255,45 @@
           (message-role tail)
           (string-contains? (message-content tail) "<runtime_context>"))))
 
+
+;; ---- 8. Bounded Virtual-Thread Channels & Multi-Agent Mailbox Bus ----
+
+(test-equal "bounded-channel-and-mailbox-bus"
+  (list #t #t #f '(a b c) #f #t "a1" "a2" "sync" "hello-peer" 2 "broadcast-note" '("a1" "a2"))
+  (let* ((sched (make-agent-scheduler 4))
+         (ch (make-channel 2))
+         (s1 (channel-try-send! ch 'a))
+         (s2 (channel-try-send! ch 'b))
+         (s3-full (channel-try-send! ch 'c))
+         ;; Blocking send on a virtual thread completes once consumer drains a slot
+         (prod (scheduler-spawn sched "chan-prod" (lambda () (channel-send! ch 'c 2.0))))
+         (v1 (call-with-values (lambda () (channel-recv! ch 2.0)) (lambda (v _ok) v)))
+         (v2 (call-with-values (lambda () (channel-recv! ch 2.0)) (lambda (v _ok) v)))
+         (v3 (call-with-values (lambda () (channel-recv! ch 2.0)) (lambda (v _ok) v)))
+         (_ (task-join prod))
+         (_ (channel-close! ch))
+         (closed-recv-ok?
+           (call-with-values (lambda () (channel-recv! ch 1.0)) (lambda (_v ok?) ok?)))
+         (send-closed-errored?
+           (guard (exn ((error-object? exn) #t))
+             (channel-try-send! ch 'd)
+             #f))
+         ;; Multi-agent mailbox bus
+         (bus (make-agent-bus 8))
+         (_ (bus-register! bus "a1"))
+         (_ (bus-register! bus "a2"))
+         (_ (bus-register! bus "a3"))
+         (_ (bus-send! bus "a1" "a2" "hello-peer" "sync"))
+         (env1 (bus-recv! bus "a2" 1.0))
+         (bcast-n (bus-broadcast! bus "a1" "broadcast-note" "news"))
+         (env2 (bus-try-recv! bus "a3"))
+         (_ (bus-unregister! bus "a3")))
+    (list s1 s2 s3-full (list v1 v2 v3)
+          closed-recv-ok? send-closed-errored?
+          (envelope-from env1) (envelope-to env1)
+          (envelope-topic env1) (envelope-payload env1)
+          bcast-n (envelope-payload env2)
+          (bus-agents bus))))
+
 (test-end "npl-agent-core")
 (finish-tests "npl-agent-core")

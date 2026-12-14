@@ -512,6 +512,8 @@
       (agent-use! ag (with-code-bindings-context))
       (when (app-config-enable-skills? app-cfg)
         (agent-use! ag (with-workspace-context (app-config-workspace app-cfg))))
+      (when (app-config-enable-subagent? app-cfg)
+        (agent-use! ag (with-agent-messaging)))
       (agent-use! ag (with-budget-guard budget))
       (when (app-config-compact-threshold app-cfg)
         (agent-use! ag (with-auto-compact (app-config-compact-threshold app-cfg)
