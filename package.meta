@@ -1,7 +1,7 @@
 (package
   (schema-version 3)
   (name npl-agent)
-  (version "0.1.0")
+  (version "0.3.0")
   (libraries
     ((npl agent) "lib/npl/agent.sld")
     ((npl agent openai) "lib/npl/agent/openai.sld")
@@ -9,8 +9,18 @@
     ((npl agent tools) "lib/npl/agent/tools.sld")
     ((npl agent scheduler) "lib/npl/agent/scheduler.sld")
     ((npl agent image) "lib/npl/agent/image.sld")
-    ((npl agent runtime) "lib/npl/agent/runtime.sld"))
+    ((npl agent runtime) "lib/npl/agent/runtime.sld")
+    ((npl agent budget) "lib/npl/agent/budget.sld")
+    ((npl agent compact) "lib/npl/agent/compact.sld")
+    ((npl agent skills) "lib/npl/agent/skills.sld")
+    ((npl agent config) "lib/npl/agent/config.sld")
+    ((npl agent acp) "lib/npl/agent/acp.sld"))
   (tools
-    (agent-demo "examples/agent-demo.scm"))
+    (npl-agent "cmd/npl-agent.scm")
+    (agent-demo "examples/agent-demo.scm")
+    (agent-chat "examples/agent-chat.scm"))
   (tests
-    "tests/unit/agent-test.scm"))
+    "tests/unit/core-test.scm"
+    "tests/unit/config-test.scm"
+    "tests/unit/runtime-e2e-test.scm"
+    "tests/unit/acp-test.scm"))

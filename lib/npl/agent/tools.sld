@@ -14,6 +14,7 @@
           tool-context-code-bindings-set! tool-context-scheduler
           tool-context-spawn-subagent
           npl-code-eval
+          code-bindings->context-string
           make-npl-eval-tool
           make-memory-tools
           make-fs-tools
@@ -23,7 +24,9 @@
           (scheme cxr)
           (scheme eval)
           (scheme read)
+          (scheme time)
           (scheme write)
+          (only (npl thread) make-mutex mutex-lock! mutex-unlock!)
           (npl json)
           (npl fs)
           (npl agent memory))
@@ -138,8 +141,9 @@
     ;; ---- Capability-Isolated NPL Code Mode Evaluator ----
     ;;
     ;; Uses a frozen R7RS environment exposing pure computation and data
-    ;; libraries (never fs/process/net/http). Session definitions are stored as
-    ;; plain NPL data in `code-bindings` so they survive image dump & migration.
+    ;; libraries (never fs/process/net/http), plus pure-NPL seeded PRNG helpers.
+    ;; Session definitions are stored as plain NPL data in `code-bindings` so
+    ;; they survive image dump & migration.
 
     (define *sandbox-env-cache* #f)
 
@@ -151,8 +155,63 @@
                        '(scheme cxr)
                        '(scheme inexact)
                        '(scheme write)
-                       '(npl json))))
+                       '(scheme case-lambda)
+                       '(scheme lazy)
+                       '(scheme time)
+                       '(npl json)
+                       '(npl list)
+                       '(npl vector)
+                       '(npl string)
+                       '(npl sort)
+                       '(npl hashtable)
+                       '(npl hash))))
       *sandbox-env-cache*)
+
+    ;; Pure-NPL LCG PRNG (31-bit modulus 2^31, upper 23 bits extracted)
+    ;; Synchronized with a mutex so concurrent virtual threads never race.
+    (define *prng-lock* (make-mutex "npl-prng"))
+    (define *prng-state*
+      (vector (let ((s (modulo (abs (exact (current-jiffy))) 2147483648)))
+                (if (= s 0) 123456789 s))))
+
+    (define (with-prng-lock thunk)
+      (dynamic-wind
+        (lambda () (mutex-lock! *prng-lock*))
+        thunk
+        (lambda () (mutex-unlock! *prng-lock*))))
+
+    (define (prng-next-bits!)
+      (with-prng-lock
+        (lambda ()
+          (let* ((s (vector-ref *prng-state* 0))
+                 (next (modulo (+ (* s 1103515245) 12345) 2147483648)))
+            (vector-set! *prng-state* 0 next)
+            (quotient next 256)))))
+
+    (define (npl-random-seed! seed)
+      (unless (number? seed)
+        (error "random-seed!: expected a number" seed))
+      (let ((s (modulo (abs (exact (truncate seed))) 2147483648)))
+        (with-prng-lock
+          (lambda ()
+            (vector-set! *prng-state* 0 (if (= s 0) 1 s))
+            s))))
+
+    (define (npl-random-real)
+      (/ (inexact (prng-next-bits!)) 8388608.0))
+
+    (define (npl-random n)
+      (unless (and (exact-integer? n) (> n 0))
+        (error "random: expected a positive exact integer" n))
+      (modulo (prng-next-bits!) n))
+
+    ;; Isolate sandbox stdout so (display ...) / (write ...) inside npl_eval
+    ;; never leaks raw text onto protocol transports such as ACP stdio.
+    (define (eval-in-sandbox expr env)
+      (let ((sink (open-output-string)))
+        (parameterize ((current-output-port sink))
+          (let ((fn (eval (list 'lambda '(random random-real random-seed!) expr) env)))
+            (fn npl-random npl-random-real npl-random-seed!)))))
 
     (define (bindings-set bindings sym entry)
       (let loop ((rest bindings) (acc '()) (found #f))
@@ -164,8 +223,8 @@
           (else
            (loop (cdr rest) (cons (car rest) acc) found)))))
 
-    ;; Build a let* wrapper binding stored values (quoted) and stored function
-    ;; lambdas (reconstructed from source) before evaluating `expr`.
+    ;; Build a letrec* wrapper binding stored values (quoted) and stored
+    ;; function lambdas (reconstructed from source) before evaluating `expr`.
     (define (wrap-with-bindings bindings expr)
       (if (null? bindings)
           expr
@@ -181,13 +240,16 @@
 
     (define (eval-single-form form bindings env)
       (cond
+        ((and (pair? form) (memq (car form) '(import load include)))
+         (error "npl_eval: import/load is disallowed and unnecessary; pre-loaded libraries are (scheme base char cxr inexact write case-lambda lazy time), (npl json list vector string sort hashtable hash), plus (random n), (random-real), (random-seed! s)"
+                form))
         ((and (pair? form) (eq? (car form) 'define))
          (unless (>= (length form) 3)
            (error "npl_eval: malformed define" form))
          (let ((target (cadr form)))
            (cond
              ((symbol? target)
-              (let ((val (eval (wrap-with-bindings bindings (caddr form)) env)))
+              (let ((val (eval-in-sandbox (wrap-with-bindings bindings (caddr form)) env)))
                 (values val (bindings-set bindings target (cons 'val val)))))
              ((and (pair? target) (symbol? (car target)))
               (let* ((fn-name (car target))
@@ -196,12 +258,12 @@
                      (lam (cons 'lambda (cons params body))))
                 (let ((next-b (bindings-set bindings fn-name (cons 'fn lam))))
                   ;; Validate recursive lambda compiles in sandbox env
-                  (eval (wrap-with-bindings next-b fn-name) env)
+                  (eval-in-sandbox (wrap-with-bindings next-b fn-name) env)
                   (values fn-name next-b))))
              (else
               (error "npl_eval: unsupported define target" target)))))
         (else
-         (let ((val (eval (wrap-with-bindings bindings form) env)))
+         (let ((val (eval-in-sandbox (wrap-with-bindings bindings form) env)))
            (values val bindings)))))
 
     ;; Evaluates one or more NPL expressions sequentially, returning
@@ -219,10 +281,39 @@
                 (lambda (val next-bindings)
                   (loop (cdr rest) next-bindings val)))))))
 
+    (define (truncate-preview s max-chars)
+      (if (<= (string-length s) max-chars)
+          s
+          (string-append (substring s 0 max-chars) "...")))
+
+    (define (code-bindings->context-string bindings)
+      (if (null? bindings)
+          ""
+          (let ((out (open-output-string)))
+            (write-string "Persistent NPL Code Mode Bindings (already defined in npl_eval — call directly without redefining):\n" out)
+            (for-each
+              (lambda (b)
+                (let ((sym (car b))
+                      (spec (cdr b)))
+                  (write-string "- " out)
+                  (if (and (pair? spec) (eq? (car spec) 'fn)
+                           (pair? (cdr spec)) (pair? (cddr spec)))
+                      (let ((params (cadr (cdr spec))))
+                        (write (cons sym params) out))
+                      (begin
+                        (write sym out)
+                        (write-string " = " out)
+                        (write-string
+                          (truncate-preview (datum->string (if (pair? spec) (cdr spec) spec)) 80)
+                          out)))
+                  (newline out)))
+              bindings)
+            (get-output-string out))))
+
     (define (make-npl-eval-tool)
       (make-tool
         "npl_eval"
-        "Evaluate NPL (R7RS Scheme) S-expressions natively in a capability-isolated session environment. Supports persistent (define ...) bindings and optional storage into NPL object memory."
+        "Evaluate NPL (R7RS Scheme) S-expressions in a persistent, capability-isolated session. Definitions via (define ...) persist automatically across calls—REUSE already-defined functions instead of redefining them. Pre-loaded libraries (do NOT call import/load): (scheme base char cxr inexact write case-lambda lazy time), (npl json list vector string sort hashtable hash), plus (random n), (random-real), (random-seed! s). When store_as is set, the result is saved to memory automatically (no need to call memory_set)."
         (list (cons 'type "object")
               (cons 'properties
                     (list (cons 'code
@@ -230,7 +321,7 @@
                                       (cons 'description "NPL S-expression code to evaluate.")))
                           (cons 'store_as
                                 (list (cons 'type "string")
-                                      (cons 'description "Optional memory key to store the resulting NPL object.")))))
+                                      (cons 'description "Optional memory key to automatically store the resulting NPL object.")))))
               (cons 'required (vector "code")))
         (lambda (args ctx)
           (let ((code (arg-ref args 'code #f))
@@ -241,9 +332,12 @@
               (lambda () (npl-code-eval code (tool-context-code-bindings ctx)))
               (lambda (result new-bindings)
                 (tool-context-code-bindings-set! ctx new-bindings)
-                (when (and (string? store-as) (> (string-length store-as) 0))
-                  (memory-put! (tool-context-memory ctx) store-as result '(code-mode)))
-                (datum->string result)))))))
+                (if (and (string? store-as) (> (string-length store-as) 0))
+                    (begin
+                      (memory-put! (tool-context-memory ctx) store-as result '(code-mode))
+                      (string-append "(stored in memory key '" store-as ") => "
+                                     (datum->string result)))
+                    (datum->string result))))))))
 
     ;; ---- NPL Object Memory Tools ----
 
@@ -311,7 +405,7 @@
                          (list (cons 'key (symbol->string (memory-entry-key e)))
                                (cons 'version (memory-entry-version e))
                                (cons 'tags (list->vector (map symbol->string (memory-entry-tags e))))
-                               (cons 'datum (datum->string (memory-entry-value e)))))
+                               (cons 'datum (truncate-preview (datum->string (memory-entry-value e)) 180))))
                        entries))))))))
 
     ;; ---- Workspace-Scoped Filesystem Tools ----

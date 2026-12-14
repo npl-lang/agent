@@ -1,5 +1,11 @@
 ;; examples/agent-chat.scm — Interactive multi-turn CLI chat powered by (npl agent).
 ;;
+;; Composes Pi-agent-style capabilities onto the core runtime via `agent-use!`:
+;;   - (with-code-bindings-context)   : exposes defined npl_eval functions for reuse
+;;   - (with-workspace-context dir)    : loads AGENTS.md & .agents/skills catalog
+;;   - (with-auto-compact ...)         : compacts long transcripts safely
+;;   - (with-budget-guard budget)      : tracks token usage & enforces caps
+;;
 ;; Usage:
 ;;   OPENAI_API_KEY=test \
 ;;   OPENAI_BASE_URL=http://127.0.0.1:11434/v1 \
@@ -9,7 +15,6 @@
         (scheme process-context)
         (scheme write)
         (npl fs)
-        (npl json)
         (npl agent))
 
 (define (string-trim-spaces s)
@@ -39,26 +44,47 @@
   (string-trim-spaces
     (substring line (string-length prefix) (string-length line))))
 
+(define (env-int name default)
+  (let ((v (get-environment-variable name)))
+    (if (and v (> (string-length v) 0))
+        (let ((n (string->number v)))
+          (if (and (exact-integer? n) (> n 0)) n default))
+        default)))
+
 (define (build-chat-tools workspace-dir)
   (let ((tools (make-standard-tool-registry workspace-dir)))
     (tool-registry-register! tools (make-subagent-tool))
     tools))
 
+;; Compose all chat capabilities onto an agent instance.
+(define (attach-chat-capabilities! ag workspace budget compact-threshold)
+  (agent-use! ag (with-code-bindings-context))
+  (agent-use! ag (with-workspace-context workspace))
+  (agent-use! ag (with-auto-compact compact-threshold 6 'deterministic))
+  (agent-use! ag (with-budget-guard budget))
+  ag)
+
 (define (print-help)
   (display "Commands:\n")
-  (display "  /memory              Show all NPL objects in session memory\n")
+  (display "  /memory              Show NPL objects in session memory\n")
   (display "  /bindings            Show persistent NPL Code Mode definitions\n")
-  (display "  /eval &lt;expr&gt;         Run NPL code directly in the session sandbox\n")
-  (display "  /checkpoint &lt;name&gt;   Save an in-memory checkpoint\n")
-  (display "  /restore &lt;name&gt;      Restore a saved checkpoint\n")
-  (display "  /dump &lt;path&gt;         Dump portable session image (.nplimg)\n")
-  (display "  /load &lt;path&gt;         Load session image and continue chatting\n")
+  (display "  /history             Show conversation transcript\n")
+  (display "  /budget              Show token & turn usage against budget\n")
+  (display "  /compact [llm]       Compact older turns (deterministic or llm)\n")
+  (display "  /skills              Show discovered .agents/skills catalog\n")
+  (display "  /eval <expr>         Evaluate NPL code directly in session sandbox\n")
+  (display "  /checkpoint <name>   Save an in-memory checkpoint\n")
+  (display "  /restore <name>      Restore a saved checkpoint\n")
+  (display "  /dump <path>         Dump portable session image (.nplimg)\n")
+  (display "  /load <path>         Load session image and continue chatting\n")
   (display "  /tools               List available agent tools\n")
   (display "  /help                Show this help\n")
   (display "  /quit                Exit\n"))
 
 (define (format-err exn)
   (cond
+    ((budget-exceeded-error? exn)
+     (string-append "Budget exceeded: " (budget-exceeded-reason exn)))
     ((openai-error? exn)
      (string-append "OpenAI HTTP " (number->string (openai-error-status exn))
                     ": " (openai-error-message exn)))
@@ -94,22 +120,42 @@
         (display outcome)
         (newline))))
 
+(define (print-budget budget ag)
+  (let ((sum (budget-summary budget))
+        (est (estimate-messages-tokens (agent-messages ag))))
+    (display "Budget:\n")
+    (display "  prompt_tokens     : ") (display (cdr (assq 'prompt-tokens sum))) (newline)
+    (display "  completion_tokens : ") (display (cdr (assq 'completion-tokens sum))) (newline)
+    (display "  total_tokens      : ") (display (cdr (assq 'total-tokens sum))) (newline)
+    (display "  turns             : ") (display (cdr (assq 'turns sum))) (newline)
+    (display "  transcript_est    : ~") (display est) (display " tokens\n")
+    (let ((rem (cdr (assq 'remaining-tokens sum))))
+      (when rem
+        (display "  remaining_tokens  : ") (display rem) (newline)))))
+
 (define (main)
   (let* ((base-url (or (get-environment-variable "OPENAI_BASE_URL")
                        "https://api.openai.com/v1"))
          (api-key (or (get-environment-variable "OPENAI_API_KEY") ""))
          (model (or (get-environment-variable "OPENAI_MODEL") "gpt-4o-mini"))
+         (max-tokens (env-int "NPL_AGENT_MAX_TOKENS" #f))
+         (compact-at (env-int "NPL_AGENT_COMPACT_TOKENS" 12000))
          (workspace (fs-current-directory))
          (cfg (make-openai-config base-url api-key model))
          (sched (make-agent-scheduler 4))
+         (budget (make-agent-budget max-tokens #f #f))
          (sys-prompt
-           "You are an NPL-native interactive coding agent. You have npl_eval (R7RS Scheme Code Mode), NPL object memory tools (memory_set/memory_get/memory_list), workspace file tools (fs_read/fs_write/fs_list), and spawn_subagent. Prefer npl_eval for calculations and store important structured results as NPL objects in memory.")
-         (ag (make-agent cfg sys-prompt (build-chat-tools workspace) sched)))
+           "You are an NPL-native interactive coding agent. Use npl_eval (persistent R7RS Scheme Code Mode) for calculations and reuse already-defined functions listed under Persistent NPL Code Mode Bindings. Use store_as in npl_eval or memory_set/memory_get for structured NPL objects, fs_read/fs_write/fs_list for workspace files, load_skill when a skill matches, and spawn_subagent for independent subtasks.")
+         (ag (attach-chat-capabilities!
+               (make-agent cfg sys-prompt (build-chat-tools workspace) sched)
+               workspace budget compact-at)))
 
     (display "NPL Agent Interactive Chat\n")
     (display "  endpoint : ") (display base-url) (newline)
     (display "  model    : ") (display model) (newline)
     (display "  workspace: ") (display workspace) (newline)
+    (display "  extensions: ")
+    (write (map agent-extension-name (agent-extensions ag))) (newline)
     (display "Type /help for commands, /quit or Ctrl-D to exit.\n\n")
 
     (let loop ((current-ag ag))
@@ -132,33 +178,37 @@
                  (write (tool-registry-names (agent-tools current-ag)))
                  (newline)
                  (loop current-ag))
+                ((string=? line "/budget")
+                 (print-budget budget current-ag)
+                 (loop current-ag))
+                ((string=? line "/skills")
+                 (let ((cat (skills-catalog-string (discover-skills workspace))))
+                   (display (if (string=? cat "") "(no skills found in .agents/skills or skills)\n" cat)))
+                 (loop current-ag))
+                ((or (string=? line "/compact") (string-prefix? "/compact " line))
+                 (let* ((arg (if (string=? line "/compact") "" (command-arg line "/compact ")))
+                        (mode (if (string=? arg "llm") 'llm 'deterministic)))
+                   (guard (exn (else (display "compact error: ")
+                                     (display (format-err exn)) (newline)))
+                     (let ((dropped (agent-compact! current-ag 6 mode)))
+                       (display "Compacted ") (display dropped)
+                       (display " earlier turn(s) [mode=") (display mode) (display "].\n"))))
+                 (loop current-ag))
                 ((string=? line "/memory")
                  (let ((s (memory->context-string (agent-memory current-ag))))
                    (display (if (string=? s "") "(memory is empty)\n" s)))
                  (loop current-ag))
                 ((string=? line "/bindings")
-                 (let ((bs (agent-code-bindings current-ag)))
-                   (if (null? bs)
-                       (display "(no persistent Code Mode bindings)\n")
-                       (for-each
-                         (lambda (b)
-                           (display "  ") (write (car b))
-                           (display " = ") (write (cdr b)) (newline))
-                         bs)))
+                 (let ((s (code-bindings->context-string (agent-code-bindings current-ag))))
+                   (display (if (string=? s "") "(no persistent Code Mode bindings)\n" s)))
                  (loop current-ag))
                 ((string-prefix? "/eval " line)
                  (let ((code (command-arg line "/eval ")))
                    (guard (exn (else (display "eval error: ")
                                      (display (format-err exn)) (newline)))
-                     (let* ((eval-tool (tool-registry-ref (agent-tools current-ag) "npl_eval"))
-                            (ctx (make-tool-context
-                                   (agent-memory current-ag)
-                                   (vector (agent-code-bindings current-ag))
-                                   (agent-scheduler current-ag)
-                                   (lambda (p) (task-join (agent-spawn-subagent current-ag p))))))
-                       (display "=> ")
-                       (display ((tool-handler eval-tool) (list (cons 'code code)) ctx))
-                       (newline))))
+                     (display "=> ")
+                     (write (agent-eval! current-ag code))
+                     (newline)))
                  (loop current-ag))
                 ((string-prefix? "/checkpoint " line)
                  (let ((name (command-arg line "/checkpoint ")))
@@ -185,14 +235,18 @@
                            (guard (exn (else (display "load error: ")
                                              (display (format-err exn)) (newline)
                                              #f))
-                             (agent-load-image path api-key
-                                               (build-chat-tools workspace)
-                                               sched base-url))))
+                             (attach-chat-capabilities!
+                               (agent-load-image path api-key
+                                                 (build-chat-tools workspace)
+                                                 sched base-url)
+                               workspace budget compact-at))))
                      (if loaded
                          (begin
                            (display "Loaded session image from ") (display path)
                            (display " (steps=") (display (agent-step-count loaded))
+                           (display ", messages=") (display (length (agent-messages loaded)))
                            (display ", memory=") (display (memory-size (agent-memory loaded)))
+                           (display ", bindings=") (display (length (agent-code-bindings loaded)))
                            (display ")\n")
                            (loop loaded))
                          (loop current-ag)))))
