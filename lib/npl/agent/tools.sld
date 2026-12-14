@@ -13,6 +13,7 @@
           tool-context-memory tool-context-code-bindings
           tool-context-code-bindings-set! tool-context-scheduler
           tool-context-spawn-subagent
+          tool-context-agent-id tool-context-bus tool-context-cancelled?
           npl-code-eval
           code-bindings->context-string
           make-npl-eval-tool
@@ -46,15 +47,29 @@
       (entries registry-entries registry-entries-set!))
 
     (define-record-type <tool-context>
-      (%make-tool-context memory code-bindings-box scheduler spawn-subagent)
+      (%make-tool-context memory code-bindings-box scheduler spawn-subagent
+                          agent-id bus cancelled-fn)
       tool-context?
       (memory tool-context-memory)
       (code-bindings-box tool-context-code-bindings-box)
       (scheduler tool-context-scheduler)
-      (spawn-subagent tool-context-spawn-subagent))
+      (spawn-subagent tool-context-spawn-subagent)
+      (agent-id tool-context-agent-id)
+      (bus tool-context-bus)
+      (cancelled-fn tool-context-cancelled-fn))
 
-    (define (make-tool-context memory code-bindings-box scheduler spawn-subagent)
-      (%make-tool-context memory code-bindings-box scheduler spawn-subagent))
+    (define make-tool-context
+      (case-lambda
+        ((memory code-bindings-box scheduler spawn-subagent)
+         (%make-tool-context memory code-bindings-box scheduler spawn-subagent
+                             #f #f (lambda () #f)))
+        ((memory code-bindings-box scheduler spawn-subagent agent-id bus cancelled-fn)
+         (%make-tool-context memory code-bindings-box scheduler spawn-subagent
+                             agent-id bus cancelled-fn))))
+
+    (define (tool-context-cancelled? ctx)
+      (let ((fn (tool-context-cancelled-fn ctx)))
+        (and (procedure? fn) (fn))))
 
     (define (tool-context-code-bindings ctx)
       (vector-ref (tool-context-code-bindings-box ctx) 0))
